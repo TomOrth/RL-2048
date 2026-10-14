@@ -363,18 +363,18 @@ class MLXPolicy:
 
 
 def make_policy(
-    name: Literal["random", "greedy", "mlx"],
+    name: Literal["random", "greedy", "mlx", "hf"],
     selector_seed: int,
     model_path: Path | None,
     adapter_path: Path | None,
 ) -> Policy:
-    """Construct a policy, importing MLX only when that policy is selected.
+    """Construct a policy, importing model libraries only for the selected backend.
 
     Args:
         name: Policy implementation to construct.
         selector_seed: Isolated RNG seed for the random policy.
-        model_path: Optional local model path for MLX evaluation.
-        adapter_path: Optional local adapter path for MLX evaluation.
+        model_path: Optional local model path for model evaluation.
+        adapter_path: Optional local adapter path for model evaluation.
 
     Returns:
         A policy implementing the shared legal-action interface.
@@ -384,6 +384,14 @@ def make_policy(
 
     if name == "greedy":
         return GreedyPolicy()
+
+    if name == "hf":
+        from experiments.grpo.policy import HFContinuationPolicy
+
+        return HFContinuationPolicy(
+            model_path or ROOT / "artifacts/models/qwen3-1.7b-sft-2048",
+            adapter_path=adapter_path,
+        )
 
     return MLXPolicy(model_path or ROOT / "artifacts/models/qwen3-1.7b", adapter_path)
 

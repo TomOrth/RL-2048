@@ -1,6 +1,6 @@
 # Experiments
 
-This directory contains the MLX SFT pipeline and shared-engine evaluation tools. See [the completed smoke-test report](../docs/sft-smoke-results.md). GRPO is a later milestone.
+This directory contains the MLX SFT pipeline, a 2048 OpenEnv game environment, CUDA GRPO experiments, and shared-engine evaluation tools. See [the completed SFT smoke-test report](../docs/sft-smoke-results.md) and the [GRPO training guide](../docs/grpo-training.md) for fresh-game collection and matched reward runs.
 
 See [the Qwen3-1.7B Mac SFT plan](../docs/sft-plan.md) for the proposed data import, LoRA pilot, evaluation, and serving workflow using `yethdev/2048-gameplay-dataset`. The [bounded sample audit](../docs/dataset-audit.md) documents the required board-orientation correction.
 
@@ -118,7 +118,7 @@ uv run python -m experiments.evaluation.compare \
 
 The MLX policy ranks complete legal JSON answers, including EOS, using summed conditional log probabilities. It caches the common system prefix and always uses non-thinking templates. Both base and adapted policies are evaluated in FP32 because BF16 cached/full forward paths showed rounding differences. Training retains BF16 base weights. The custom loss masks exactly the JSON/EOS tokens and excludes the first padding token; the installed trainer default includes that token. The reload verifier compares cached scores with full forward passes and confirms that the saved adapter changes scores. Random move selection has its own RNG and cannot alter tile spawning.
 
-Development and final seed sets are separate and committed under `configs/`. Use final seeds only after checkpoint selection. Games report failures and move caps explicitly; paired comparison rejects incomplete games rather than hiding them. Comparison also requires matching batch sizes; reports from before batching are treated as batch size `1`. Add `--raw-generation` to board evaluation to report greedy 64-token JSON validity and action accuracy alongside candidate scoring. Current scope is offline evaluation; web API playback, CUDA portability, and GRPO remain later integrations.
+Development and final seed sets are separate and committed under `configs/`. Use final seeds only after checkpoint selection. Games report failures and move caps explicitly; paired comparison rejects incomplete games rather than hiding them. Comparison also requires matching batch sizes; reports from before batching are treated as batch size `1`. Add `--raw-generation` to board evaluation to report greedy 64-token JSON validity and action accuracy alongside candidate scoring. Current scope is offline evaluation; web API playback remains a later integration. The [GRPO training guide](../docs/grpo-training.md) covers OpenEnv interaction, fresh-game prompt collection, frozen reward preparation, matched score-only/score-plus-corner runs, and gameplay evaluation.
 
 Run all backend and experiment tests with `uv run pytest -q`. No GPU dependency is required for those unit tests; tokenizer preflight and real model checks run in the isolated MLX environment.
 

@@ -37,8 +37,20 @@ module = [
     "numpy.*",
     "transformers.*",
     "huggingface_hub.*",
+    "torch.*",
+    "peft.*",
+    "trl.*",
+    "datasets.*",
+    "unsloth.*",
+    "openenv.*",
 ]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["experiments.openenv.models", "experiments.openenv.environment", "experiments.openenv.client"]
+# The SDK is isolated from the app environment; validate its concrete interfaces
+# with the real SDK tests while checking our wrapper bodies here.
+disallow_subclassing_any = false
 
 # Test bodies are checked, without requiring annotations on every pytest fixture/test.
 [[tool.mypy.overrides]]

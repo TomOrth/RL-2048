@@ -478,7 +478,7 @@ def main() -> None:
     configure_logging()
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--policy", choices=["random", "greedy", "mlx"], required=True)
+    parser.add_argument("--policy", choices=["random", "greedy", "mlx", "hf"], required=True)
     parser.add_argument("--seeds", type=Path, default=Path("experiments/configs/seeds-development.json"))
     parser.add_argument("--limit", type=int)
     parser.add_argument("--max-moves", type=int, default=10000)
@@ -502,8 +502,8 @@ def main() -> None:
     if (args.output.exists() or args.max_moves < 1 or args.board_limit < 1 or args.batch_size < 1
             or (args.limit is not None and args.limit < 0)):
         parser.error("Use a new output file, positive move/board/batch limits, and nonnegative game limit")
-    if args.raw_generation and (args.policy != "mlx" or not args.boards):
-        parser.error("Raw generation requires --policy mlx and --boards")
+    if args.raw_generation and (args.policy not in ("mlx", "hf") or not args.boards):
+        parser.error("Raw generation requires --policy mlx or hf and --boards")
 
     seeds = json.loads(args.seeds.read_text())["seeds"]
     if not seeds or any(type(seed) is not int for seed in seeds) or len(set(seeds)) != len(seeds):
@@ -558,7 +558,8 @@ def main() -> None:
         "schema_version": 1,
         "policy": args.policy,
         "inference_policy": (
-            "summed-JSON-completion-logprob-with-EOS" if args.policy == "mlx" else args.policy
+            "summed-JSON-completion-logprob-with-EOS"
+            if args.policy in ("mlx", "hf") else args.policy
         ),
         "model_path": str(args.model_path) if args.model_path else None,
         "adapter_path": str(args.adapter_path) if args.adapter_path else None,
@@ -585,6 +586,25 @@ def main() -> None:
         report["versions"] = {name: importlib.metadata.version(name) for name in ("mlx", "mlx-lm", "transformers")}
         if args.adapter_path:
             report["adapter_sha256"] = file_hash(args.adapter_path / "adapters.safetensors")
+            report["adapter_config_sha256"] = file_hash(args.adapter_path / "adapter_config.json")
+
+    if args.policy == "hf":
+        from experiments.grpo.config import hash_weights, validate_model_artifact
+
+        path = args.model_path or ROOT / "artifacts/models/qwen3-1.7b-sft-2048"
+        artifact = validate_model_artifact(path)
+        report["model_path"] = str(path.resolve())
+        report["model_source"] = {
+            "config_sha256": file_hash(path / "config.json"),
+            "tokenizer_sha256": file_hash(path / "tokenizer.json"),
+            "weight_sha256": hash_weights(path, artifact),
+        }
+        report["evaluation_dtype"] = "float32"
+        report["versions"] = {
+            name: importlib.metadata.version(name) for name in ("torch", "transformers", "peft")
+        }
+        if args.adapter_path:
+            report["adapter_sha256"] = file_hash(args.adapter_path / "adapter_model.safetensors")
             report["adapter_config_sha256"] = file_hash(args.adapter_path / "adapter_config.json")
 
     logger.info("Saving evaluation report: %s", args.output)

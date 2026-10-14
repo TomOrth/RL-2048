@@ -1,0 +1,21 @@
+[project]
+name = "2048-grpo-cuda"
+version = "0.1.0"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+  "accelerate>=1.2,<2",
+  "datasets>=3.2,<5",
+  "peft>=0.14,<1",
+  "openenv==0.6.0",
+  "pydantic>=2.8,<3",
+  "torch>=2.6,<3",
+  "transformers>=4.51,<5",
+  "trl==0.27.1",
+]
+
+[project.optional-dependencies]
+unsloth = ["unsloth==2026.10.5; sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
