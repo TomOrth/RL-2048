@@ -6,6 +6,7 @@ import { ModelConnection } from "./components/ModelConnection";
 import { SessionDetails } from "./components/SessionDetails";
 import { useGameSession } from "./hooks/useGameSession";
 
+/** Composes the game workspace and inspector around the shared session hook. */
 export default function App() {
   const session = useGameSession();
   const onNewGame = (seed?: number) => void session.createGame(seed);
@@ -39,6 +40,7 @@ export default function App() {
           onNewGame={onNewGame}
           onDismissMessage={session.dismissMessage}
         />
+
         <aside className="inspector">
           <SessionDetails
             gameId={session.gameId}
@@ -48,14 +50,17 @@ export default function App() {
             onShare={(kind) => void session.share(kind)}
             onExport={() => void session.exportHistory()}
           />
+
           <ControllerPanel
             game={session.game}
             onControl={(mode, paused) => void session.setControl(mode, paused)}
           />
+
           <ModelConnection
             key={session.gameId ?? "no-game"}
             session={modelSession}
           />
+
           <LegalMoves moves={session.game?.legal_moves ?? []} />
           <RecentMoves history={session.history} />
         </aside>

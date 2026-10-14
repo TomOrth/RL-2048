@@ -1,3 +1,5 @@
+"""Pydantic request and response models shared by the game API."""
+
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -7,11 +9,15 @@ ControlMode = Literal["human", "external", "builtin"]
 
 
 class Control(BaseModel):
+    """Current controller and pause state for a game."""
+
     mode: ControlMode = "human"
     paused: bool = False
 
 
 class GameState(BaseModel):
+    """Public snapshot of a game's board and counters."""
+
     id: str
     revision: int
     board: list[list[int]]
@@ -25,34 +31,46 @@ class GameState(BaseModel):
 
 
 class CreateGameRequest(BaseModel):
+    """Options for creating a game."""
+
     seed: int | None = Field(default=None, ge=-(2**53 - 1), le=2**53 - 1)
     mode: ControlMode = "human"
 
 
 class CreateGameResponse(BaseModel):
+    """Initial game snapshot and seed used to create it."""
+
     state: GameState
     seed: int
 
 
 class MoveRequest(BaseModel):
+    """Move request guarded by the client's expected revision."""
+
     direction: Direction
     expected_revision: int = Field(ge=0)
     source: ControlMode = "human"
 
 
 class ControlRequest(BaseModel):
+    """Controller update guarded by the client's expected revision."""
+
     mode: ControlMode
     paused: bool = False
     expected_revision: int = Field(ge=0)
 
 
 class SpawnedTile(BaseModel):
+    """Location and value of a newly spawned tile."""
+
     row: int
     column: int
     value: int
 
 
 class TileTransition(BaseModel):
+    """Movement of one source tile during a slide."""
+
     from_row: int
     from_column: int
     to_row: int
@@ -62,6 +80,8 @@ class TileTransition(BaseModel):
 
 
 class MoveResult(BaseModel):
+    """Move outcome with the updated public game snapshot."""
+
     state: GameState
     moved: bool
     score_delta: int
@@ -70,6 +90,8 @@ class MoveResult(BaseModel):
 
 
 class LLMSettingsRequest(BaseModel):
+    """Model connection and generation settings supplied by a client."""
+
     url: str
     model: str
     api_key: str | None = None  # None preserves existing key; empty string clears it.
@@ -80,6 +102,8 @@ class LLMSettingsRequest(BaseModel):
 
 
 class LLMSettingsResponse(BaseModel):
+    """Public model settings, excluding the API key itself."""
+
     url: str
     resolved_url: str
     model: str
@@ -91,6 +115,8 @@ class LLMSettingsResponse(BaseModel):
 
 
 class LLMStatus(BaseModel):
+    """Current model activity and last response summary."""
+
     configured: bool = False
     running: bool = False
     busy: bool = False
@@ -101,6 +127,8 @@ class LLMStatus(BaseModel):
 
 
 class LLMCheckResponse(BaseModel):
+    """Text and timing returned by a non-gameplay model check."""
+
     ok: bool
     content: str
     latency_ms: float

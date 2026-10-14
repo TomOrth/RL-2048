@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type {
+  ControlMode,
   GameState,
   LLMSettings,
   LLMSettingsResponse,
@@ -18,34 +19,53 @@ const DEFAULT_SETTINGS: LLMSettings = {
   delay_seconds: 0.4,
 };
 
+/** Session operations the model controls can call without owning game state. */
 export interface ModelSessionPort {
   gameId: string | null;
   game: GameState | null;
+  /** Accepts only a current or newer snapshot for the selected session. */
   applyObservedState: (next: GameState) => void;
+  /** Applies the move and retains its transitions for board animation. */
   applyMoveResult: (result: MoveResult) => void;
+  /** Applies a controller change and honors the supplied cancellation signal. */
   setControl: (
-    mode: "human" | "external" | "builtin",
+    mode: ControlMode,
     paused?: boolean,
     signal?: AbortSignal,
   ) => Promise<GameState | null>;
 }
 
+/** Settings draft, current model status, and actions exposed to the connection panel. */
 export interface ModelConnection {
   settings: LLMSettings;
   savedSettings: LLMSettingsResponse | null;
   status: LLMStatus | null;
   message: string;
   isBusy: boolean;
+  /** True after the user explicitly requests removal of a previously saved key. */
   clearKeyRequested: boolean;
+  /** Merges edited fields into the draft without replacing the other values. */
   updateSettings: (patch: Partial<LLMSettings>) => void;
+  /** Marks the saved API key for deletion on the next settings save. */
   clearSavedKey: () => void;
+  /** Persists the current draft and updates the saved-settings snapshot. */
   saveSettings: () => Promise<void>;
+  /** Tests the configured endpoint and reports its result in the panel. */
   checkConnection: () => Promise<void>;
+  /** Requests one model move and refreshes the session snapshot. */
   step: () => Promise<void>;
+  /** Starts model play or pauses it when the model is already running. */
   runOrPause: () => Promise<void>;
+  /** Clears the panel's transient status message. */
   dismissMessage: () => void;
 }
 
+/** Manages model settings and actions for the currently selected game.
+ *
+ * @remarks API keys are never copied back from saved settings. A null draft value
+ * keeps an existing key; clearing the key sends the API's explicit empty-string value.
+ * Requests are aborted on unmount, and responses are ignored after the game changes.
+ */
 export function useModelConnection(session: ModelSessionPort): ModelConnection {
   const { game, gameId, applyObservedState, applyMoveResult, setControl } =
     session;
@@ -65,11 +85,14 @@ export function useModelConnection(session: ModelSessionPort): ModelConnection {
   const activeGameId = useRef(gameId);
   const settingsWereEdited = useRef(false);
 
+  /** Tracks requests so unmount can abort work owned by this hook. */
   const makeController = useCallback(() => {
     const controller = new AbortController();
     controllers.current.add(controller);
     return controller;
   }, []);
+
+  /** Removes completed requests from the unmount cleanup set. */
   const releaseController = useCallback((controller: AbortController) => {
     controllers.current.delete(controller);
   }, []);
@@ -89,6 +112,7 @@ export function useModelConnection(session: ModelSessionPort): ModelConnection {
     if (!gameId) return;
 
     const controller = makeController();
+
     void Promise.allSettled([
       api.settings(gameId, controller.signal),
       api.llmStatus(gameId, controller.signal),
@@ -125,10 +149,12 @@ export function useModelConnection(session: ModelSessionPort): ModelConnection {
     let timer = 0;
     let controller: AbortController | null = null;
 
+    // Poll only while visible, and never overlap status requests for this game.
     const poll = async () => {
       if (stopped || inFlight || document.hidden) return;
       inFlight = true;
       controller = makeController();
+
       try {
         const nextStatus = await api.llmStatus(gameId, controller.signal);
         if (
@@ -170,16 +196,20 @@ export function useModelConnection(session: ModelSessionPort): ModelConnection {
       setClearKeyRequested(false);
   }, []);
 
+  /** Records explicit user intent to clear the saved credential. */
   const clearSavedKey = useCallback(() => {
     settingsWereEdited.current = true;
     setSettings((current) => ({ ...current, api_key: "" }));
     setClearKeyRequested(true);
   }, []);
 
+  /** Saves the draft without exposing or replacing a saved key unless requested. */
   const saveSettings = useCallback(async () => {
     if (!gameId) return;
+
     const id = gameId;
     const controller = makeController();
+
     try {
       const saved = await api.saveSettings(
         id,
@@ -208,13 +238,16 @@ export function useModelConnection(session: ModelSessionPort): ModelConnection {
     }
   }, [gameId, settings, clearKeyRequested, makeController, releaseController]);
 
+  /** Performs a model action and then refreshes the board and model status together. */
   const perform = useCallback(
     async (action: "check" | "step" | "run" | "pause") => {
       if (!gameId || !hasGame) return;
+
       const id = gameId;
       const controller = makeController();
       if (action !== "pause") setIsBusy(true);
       setMessage("");
+
       try {
         if (action === "check") {
           const result = await api.check(id, controller.signal);
@@ -265,6 +298,7 @@ export function useModelConnection(session: ModelSessionPort): ModelConnection {
         }
       } finally {
         releaseController(controller);
+
         if (mounted.current && activeGameId.current === id) {
           if (action !== "pause") setIsBusy(false);
           const refreshController = makeController();
@@ -273,6 +307,7 @@ export function useModelConnection(session: ModelSessionPort): ModelConnection {
               api.state(id, refreshController.signal),
               api.llmStatus(id, refreshController.signal).catch(() => null),
             ]);
+
             if (
               !refreshController.signal.aborted &&
               mounted.current &&

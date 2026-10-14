@@ -9,6 +9,7 @@ const ARROWS: Record<Direction, string> = {
   right: "→",
 };
 
+/** Inputs enabled by the current controller and the server's legal-move list. */
 interface GameControlsProps {
   enabled: boolean;
   legalMoves: Direction[];
@@ -16,6 +17,7 @@ interface GameControlsProps {
   onMove: (direction: Direction) => void;
 }
 
+/** Renders the directional pad; unavailable moves are disabled before callbacks run. */
 export function GameControls({
   enabled,
   legalMoves,
@@ -37,6 +39,7 @@ export function GameControls({
           </button>
         ))}
       </div>
+
       <p>
         Use <b>↑ ↓ ← →</b> or <b>W A S D</b> to move
         <span className="mobile-hint"> · swipe the board</span>
@@ -51,6 +54,7 @@ interface SessionFooterProps {
   onNewGame: (seed?: number) => void;
 }
 
+/** Provides replay, random-start, and validated integer-seed controls. */
 export function SessionFooter({ seed, isBusy, onNewGame }: SessionFooterProps) {
   const [seedInput, setSeedInput] = useState("");
   const requestedSeed = Number(seedInput);
@@ -66,6 +70,7 @@ export function SessionFooter({ seed, isBusy, onNewGame }: SessionFooterProps) {
       <button onClick={() => onNewGame()} disabled={isBusy}>
         New random seed <b>↗</b>
       </button>
+
       <label className="seed-control">
         START WITH SEED
         <input

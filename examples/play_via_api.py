@@ -7,11 +7,25 @@ import argparse
 import json
 import random
 import time
+from typing import Any, cast
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
-def api_request(base_url: str, path: str, payload: dict | None = None) -> dict:
+def api_request(base_url: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Send one JSON request to the game API.
+
+    Args:
+        base_url: API origin, such as ``http://127.0.0.1:8000``.
+        path: API route beginning with ``/``.
+        payload: Optional JSON object, which selects POST instead of GET.
+
+    Returns:
+        Decoded JSON response object.
+
+    Raises:
+        RuntimeError: If the server returns an error or cannot be reached.
+    """
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     request = Request(
         base_url.rstrip("/") + path,
@@ -21,7 +35,7 @@ def api_request(base_url: str, path: str, payload: dict | None = None) -> dict:
     )
     try:
         with urlopen(request, timeout=10) as response:
-            return json.loads(response.read().decode("utf-8"))
+            return cast(dict[str, Any], json.loads(response.read().decode("utf-8")))
     except HTTPError as exc:
         try:
             body = json.loads(exc.read().decode("utf-8"))
@@ -33,6 +47,7 @@ def api_request(base_url: str, path: str, payload: dict | None = None) -> dict:
 
 
 def main() -> None:
+    """Play random legal moves and print progress until stopped or game over."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8000", help="FastAPI base URL")
     parser.add_argument("--seed", type=int, help="Optional reproducible game seed")

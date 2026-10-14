@@ -1,3 +1,4 @@
+/** Session metadata and actions supplied by the game-session hook. */
 interface SessionDetailsProps {
   gameId: string | null;
   seed: number | null;
@@ -7,6 +8,7 @@ interface SessionDetailsProps {
   onExport: () => void;
 }
 
+/** Displays session identifiers and provides copy and history-export actions. */
 export function SessionDetails({
   gameId,
   seed,
@@ -21,12 +23,14 @@ export function SessionDetails({
         <h2>Session</h2>
         <span className="revision">REV {revision ?? "—"}</span>
       </div>
+
       <div className="session-id">
         <span>GAME ID</span>
         <button onClick={() => onShare("game-id")} disabled={!gameId}>
           {gameId ? `${gameId.slice(0, 19)}…` : "Waiting for game"} <b>⧉</b>
         </button>
       </div>
+
       <div className="session-meta">
         <div>
           <span>SEED</span>
@@ -37,6 +41,7 @@ export function SessionDetails({
           <strong>{moveCount ?? "—"}</strong>
         </div>
       </div>
+
       <div className="session-actions">
         <button onClick={() => onShare("share-url")} disabled={!gameId}>
           Copy share link <span>↗</span>

@@ -19,6 +19,7 @@ const KEY_DIRECTIONS: Record<string, Direction> = {
   d: "right",
 };
 
+/** State and actions exposed to the game workspace. */
 export interface GameSession {
   gameId: string | null;
   game: GameState | null;
@@ -27,26 +28,41 @@ export interface GameSession {
   message: string;
   isBusy: boolean;
   lastMove: MoveResult | null;
+  /** Applies a matching session snapshot unless its revision is stale. */
   applyState: (next: GameState) => void;
+  /** Applies a polled snapshot and clears animation data when it advances. */
   applyObservedState: (next: GameState) => void;
+  /** Applies a move result and retains its transitions for board animation. */
   applyMoveResult: (result: MoveResult) => void;
+  /** Sends a legal human move; overlapping moves are ignored. */
   move: (direction: Direction) => Promise<void>;
+  /** Creates and selects a new session; an optional seed makes it reproducible. */
   createGame: (seed?: number) => Promise<void>;
+  /** Changes controller ownership; a supplied signal cancels the request. */
   setControl: (
     mode: ControlMode,
     paused?: boolean,
     signal?: AbortSignal,
   ) => Promise<GameState | null>;
+  /** Copies the game ID, share link, or API URL to the clipboard. */
   share: (kind: "game-id" | "share-url" | "api-url") => Promise<void>;
+  /** Downloads the latest server history as formatted JSON. */
   exportHistory: () => Promise<void>;
   dismissMessage: () => void;
 }
 
+/** Restores the game selected in the URL, falling back to the last local session. */
 function readInitialGameId(): string | null {
   const queryId = new URLSearchParams(window.location.search).get("game");
   return queryId || window.localStorage.getItem("2048-game-id");
 }
 
+/** Owns session state and coordinates user actions with server-authoritative snapshots.
+ *
+ * @remarks Poll and command responses may arrive out of order. Only snapshots for the
+ * active game with a non-stale revision are applied; pending requests are aborted on
+ * unmount, and polling pauses while the page is hidden.
+ */
 export function useGameSession(): GameSession {
   const [gameId, setGameId] = useState(readInitialGameId);
   const [game, setGame] = useState<GameState | null>(null);
@@ -62,12 +78,14 @@ export function useGameSession(): GameSession {
   const creationSequence = useRef(0);
   const activeRequests = useRef(new Set<AbortController>());
 
+  /** Registers a request for cleanup when this hook unmounts. */
   const createController = useCallback(() => {
     const controller = new AbortController();
     activeRequests.current.add(controller);
     return controller;
   }, []);
 
+  /** Removes a completed request from the hook's cleanup set. */
   const releaseController = useCallback((controller: AbortController) => {
     activeRequests.current.delete(controller);
   }, []);
@@ -80,7 +98,9 @@ export function useGameSession(): GameSession {
     [],
   );
 
+  /** Applies a current or newer snapshot and advances the revision watermark. */
   const applyState = useCallback((next: GameState) => {
+    // Polling and command responses can arrive out of order; revisions only move forward.
     if (activeGameId.current !== next.id || next.revision < revision.current)
       return;
     revision.current = next.revision;
@@ -88,6 +108,7 @@ export function useGameSession(): GameSession {
     setGame(next);
   }, []);
 
+  /** Keeps a move's transition data only when its state belongs to this session and is current. */
   const applyMoveResult = useCallback(
     (result: MoveResult) => {
       if (
@@ -101,6 +122,7 @@ export function useGameSession(): GameSession {
     [applyState],
   );
 
+  /** Applies a poll result and drops old movement animation data after state advances. */
   const applyObservedState = useCallback(
     (next: GameState) => {
       if (activeGameId.current !== next.id || next.revision < revision.current)
@@ -111,6 +133,7 @@ export function useGameSession(): GameSession {
     [applyState],
   );
 
+  /** Refreshes a game snapshot while discarding results for a session that is no longer selected. */
   const refreshState = useCallback(
     async (id: string, signal?: AbortSignal) => {
       const next = await api.state(id, signal);
@@ -120,6 +143,7 @@ export function useGameSession(): GameSession {
     [applyState],
   );
 
+  /** Switches local state immediately and resets data that belongs to the old session. */
   const selectGame = useCallback((id: string, initialState?: GameState) => {
     activeGameId.current = id;
     revision.current = initialState?.revision ?? -1;
@@ -152,12 +176,14 @@ export function useGameSession(): GameSession {
     const controller = new AbortController();
     void (async () => {
       try {
+        // Load the current board and its history together; cleanup cancels both requests.
         const [current, log] = await Promise.all([
           api.state(gameId, controller.signal),
           api.history(gameId, controller.signal),
         ]);
         if (controller.signal.aborted || activeGameId.current !== gameId)
           return;
+
         applyState(current);
         setHistory(log);
         setSeed(log.seed);
@@ -187,10 +213,12 @@ export function useGameSession(): GameSession {
       if (stopped || inFlight || document.hidden) return;
       inFlight = true;
       controller = new AbortController();
+
       try {
         pollCount += 1;
         const [current, log] = await Promise.all([
           api.state(gameId, controller.signal),
+          // Fetch the larger history payload every sixth poll to limit overhead.
           pollCount % 6 === 0
             ? api.history(gameId, controller.signal).catch(() => null)
             : Promise.resolve(null),
@@ -236,6 +264,7 @@ export function useGameSession(): GameSession {
     };
   }, [gameId, applyObservedState]);
 
+  /** Sends a revision-checked human move and refreshes history after success. */
   const move = useCallback(
     async (direction: Direction) => {
       const currentGame = gameSnapshot.current;
@@ -246,11 +275,13 @@ export function useGameSession(): GameSession {
         moveInFlight.current
       )
         return;
+
       const id = currentGame.id;
       const controller = createController();
       moveInFlight.current = true;
       setIsBusy(true);
       setMessage("");
+
       try {
         const result = await api.move(
           id,
@@ -259,7 +290,7 @@ export function useGameSession(): GameSession {
           controller.signal,
         );
         if (activeGameId.current !== id) return;
-        if (result.state.revision >= revision.current) setLastMove(result);
+
         applyMoveResult(result);
         const historyController = createController();
         void api
@@ -313,12 +344,15 @@ export function useGameSession(): GameSession {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [move]);
 
+  /** Selects the newest successfully created session if requests overlap. */
   const createGame = useCallback(
     async (requestedSeed?: number) => {
+      // If the user starts multiple games quickly, only the latest creation wins.
       const request = ++creationSequence.current;
       const controller = createController();
       setIsBusy(true);
       setMessage("");
+
       try {
         const created = await api.create(requestedSeed, controller.signal);
         if (controller.signal.aborted || request !== creationSequence.current)
@@ -343,12 +377,15 @@ export function useGameSession(): GameSession {
     [selectGame, createController, releaseController],
   );
 
+  /** Forwards an optional caller signal and applies the returned controller state. */
   const setControl = useCallback(
     async (mode: ControlMode, paused = false, signal?: AbortSignal) => {
       const currentGame = gameSnapshot.current;
       if (!currentGame) return null;
+
       const id = currentGame.id;
       const controller = createController();
+
       try {
         const updated = await api.control(
           id,
@@ -384,9 +421,11 @@ export function useGameSession(): GameSession {
     [applyObservedState, createController, releaseController],
   );
 
+  /** Copies a session identifier or URL and reports clipboard success or failure. */
   const share = useCallback(
     async (kind: "game-id" | "share-url" | "api-url") => {
       if (!gameId) return;
+
       const value =
         kind === "game-id"
           ? gameId
@@ -404,10 +443,13 @@ export function useGameSession(): GameSession {
     [gameId],
   );
 
+  /** Fetches the latest history and releases the temporary download URL. */
   const exportHistory = useCallback(async () => {
     if (!gameId) return;
+
     const id = gameId;
     const controller = createController();
+
     try {
       const log = await api.history(id, controller.signal);
       if (controller.signal.aborted || activeGameId.current !== id) return;

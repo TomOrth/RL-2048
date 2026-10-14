@@ -2,6 +2,7 @@ import { useRef } from "react";
 import type { CSSProperties } from "react";
 import type { Direction, GameState, MoveResult } from "../api/types";
 
+/** Converts a cell delta into a percentage offset that also accounts for grid gaps. */
 function offsetForCells(delta: number): string {
   if (delta === 0) return "0%";
   const gapTerms = Array.from({ length: Math.abs(delta) }, () =>
@@ -10,14 +11,19 @@ function offsetForCells(delta: number): string {
   return `calc(${delta * 100}% ${gapTerms})`;
 }
 
+/** Server state and callbacks needed to render and operate the game board. */
 interface BoardProps {
   game: GameState | null;
   gameId: string | null;
+  /** The latest move result supplies the transition paths for tile animation. */
   lastMove: MoveResult | null;
+  /** Called after a touch swipe exceeds the board's minimum movement threshold. */
   onMove: (direction: Direction) => void;
+  /** Starts a new session from the empty or game-over board state. */
   onNewGame: () => void;
 }
 
+/** Renders the server-provided board and uses move transitions only for animation. */
 export function Board({
   game,
   gameId,
@@ -27,13 +33,16 @@ export function Board({
 }: BoardProps) {
   const touchStart = useRef<{ x: number; y: number } | null>(null);
 
+  /** Resolves a swipe to its dominant axis and ignores gestures shorter than 24px. */
   const finishSwipe = (x: number, y: number) => {
     const start = touchStart.current;
     touchStart.current = null;
     if (!start) return;
+
     const dx = x - start.x;
     const dy = y - start.y;
     if (Math.max(Math.abs(dx), Math.abs(dy)) < 24) return;
+
     onMove(
       Math.abs(dx) > Math.abs(dy)
         ? dx > 0
@@ -68,6 +77,7 @@ export function Board({
               const spawned =
                 lastMove?.spawned_tile?.row === rowIndex &&
                 lastMove.spawned_tile.column === columnIndex;
+
               const transitions =
                 lastMove?.transitions.filter(
                   (transition) =>
@@ -77,6 +87,7 @@ export function Board({
               const merged = transitions.some(
                 (transition) => transition.merged,
               );
+
               const slide = transitions[0];
               const slideStyle = slide
                 ? ({

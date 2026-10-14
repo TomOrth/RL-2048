@@ -7,6 +7,7 @@ const ARROWS: Record<Direction, string> = {
   right: "→",
 };
 
+/** Lists directions accepted by the current server board state. */
 export function LegalMoves({ moves }: { moves: Direction[] }) {
   return (
     <section className="inspect-section legal-section">
@@ -14,6 +15,7 @@ export function LegalMoves({ moves }: { moves: Direction[] }) {
         <h2>Legal moves</h2>
         <span>{moves.length} available</span>
       </div>
+
       <div className="legal-moves">
         {moves.length ? (
           moves.map((move) => (
@@ -29,14 +31,17 @@ export function LegalMoves({ moves }: { moves: Direction[] }) {
   );
 }
 
+/** Shows the six newest persisted moves, newest first. */
 export function RecentMoves({ history }: { history: GameHistory | null }) {
   const moves = history?.moves ?? [];
+
   return (
     <section className="inspect-section history-section">
       <div className="section-title">
         <h2>Recent moves</h2>
         <span>{moves.length} total</span>
       </div>
+
       {moves.length ? (
         <ol>
           {moves

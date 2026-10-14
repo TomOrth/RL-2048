@@ -6,12 +6,53 @@ dependencies = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "httpx>=0.27,<1", "pyda
 
 [dependency-groups]
 dev = [
+    "mypy>=1.18,<3",
     "pytest>=8,<10",
     "pytest-asyncio>=0.24,<2",
     "pytest-cov>=7.1.0",
+    "ruff>=0.13,<1",
+    "types-tqdm>=4.66,<5",
 ]
 
 [tool.pytest.ini_options]
-pythonpath = ["backend"]
+pythonpath = ["backend", "."]
 asyncio_mode = "auto"
-testpaths = ["backend/tests"]
+testpaths = ["backend/tests", "experiments/tests"]
+
+[tool.mypy]
+files = ["backend", "experiments", "examples"]
+mypy_path = ["$MYPY_CONFIG_FILE_DIR/backend", "$MYPY_CONFIG_FILE_DIR"]
+explicit_package_bases = true
+python_version = "3.11"
+strict = true
+show_error_codes = true
+
+# Optional training/plot libraries are absent from the lightweight app environment.
+# Keep the project's own modules checked; only unresolved third-party imports are relaxed.
+[[tool.mypy.overrides]]
+module = [
+    "mlx.*",
+    "mlx_lm.*",
+    "matplotlib.*",
+    "numpy.*",
+    "transformers.*",
+    "huggingface_hub.*",
+]
+ignore_missing_imports = true
+
+# Test bodies are checked, without requiring annotations on every pytest fixture/test.
+[[tool.mypy.overrides]]
+module = ["tests.*", "experiments.tests.*"]
+disallow_untyped_defs = false
+disallow_untyped_calls = false
+disallow_any_generics = false
+
+[tool.ruff.lint]
+select = ["D"]
+ignore = ["D105", "D107"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["D"]

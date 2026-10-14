@@ -4,11 +4,14 @@ import {
   type ModelSessionPort,
 } from "../hooks/useModelConnection";
 
+/** Renders the model settings form and invokes the connection hook's actions. */
 export function ModelConnection({ session }: { session: ModelSessionPort }) {
   const model = useModelConnection(session);
   const settings = model.settings;
+
   const setSettings = (patch: Partial<LLMSettings>) =>
     model.updateSettings(patch);
+
   const statusLabel = model.status?.running
     ? "RUNNING"
     : model.savedSettings
@@ -25,6 +28,7 @@ export function ModelConnection({ session }: { session: ModelSessionPort }) {
           {statusLabel}
         </span>
       </div>
+
       <label className="field">
         Server URL
         <input
@@ -33,6 +37,7 @@ export function ModelConnection({ session }: { session: ModelSessionPort }) {
           placeholder="http://localhost:8001/v1"
         />
       </label>
+
       <label className="field">
         Model name
         <input
@@ -41,6 +46,7 @@ export function ModelConnection({ session }: { session: ModelSessionPort }) {
           placeholder="e.g. gpt-4.1-mini"
         />
       </label>
+
       <label className="field">
         API key{" "}
         <span className="optional">
@@ -58,6 +64,7 @@ export function ModelConnection({ session }: { session: ModelSessionPort }) {
           autoComplete="new-password"
         />
       </label>
+
       <div className="field-grid">
         <label className="field">
           Token limit
@@ -84,6 +91,7 @@ export function ModelConnection({ session }: { session: ModelSessionPort }) {
           />
         </label>
       </div>
+
       <div className="field-grid">
         <label className="field">
           Token field
@@ -114,9 +122,11 @@ export function ModelConnection({ session }: { session: ModelSessionPort }) {
           />
         </label>
       </div>
+
       {model.savedSettings?.resolved_url && (
         <p className="resolved-url">POST {model.savedSettings.resolved_url}</p>
       )}
+
       <div className="model-actions">
         <button
           className="quiet-button"
@@ -133,11 +143,13 @@ export function ModelConnection({ session }: { session: ModelSessionPort }) {
           Check
         </button>
       </div>
+
       {model.savedSettings?.api_key_configured && (
         <button className="clear-key" onClick={model.clearSavedKey}>
           Clear saved API key
         </button>
       )}
+
       <div className="run-actions">
         <button
           onClick={() => void model.step()}
@@ -154,6 +166,7 @@ export function ModelConnection({ session }: { session: ModelSessionPort }) {
           <span>{model.status?.running ? "Ⅱ" : "▶"}</span>
         </button>
       </div>
+
       {model.message && (
         <div className="notice model-notice" role="status">
           <span>{model.message}</span>
@@ -162,9 +175,11 @@ export function ModelConnection({ session }: { session: ModelSessionPort }) {
           </button>
         </div>
       )}
+
       {model.status?.error && (
         <p className="model-error">{model.status.error}</p>
       )}
+
       {model.status?.last_action && (
         <p className="last-action">
           Last choice <b>{model.status.last_action}</b>

@@ -1,10 +1,13 @@
-import type { GameState } from "../api/types";
+import type { ControlMode, GameState } from "../api/types";
 
+/** Current session state and controller-selection callback for the inspector. */
 interface ControllerPanelProps {
   game: GameState | null;
-  onControl: (mode: "human" | "external" | "builtin", paused?: boolean) => void;
+  /** Requests controller ownership or toggles its paused state. */
+  onControl: (mode: ControlMode, paused?: boolean) => void;
 }
 
+/** Shows the current owner and offers pause, resume, and takeover actions. */
 export function ControllerPanel({ game, onControl }: ControllerPanelProps) {
   const mode = game?.control.mode;
   const isPaused = game?.control.paused ?? false;
@@ -48,6 +51,7 @@ export function ControllerPanel({ game, onControl }: ControllerPanelProps) {
           Model
         </button>
       </div>
+
       <p className="control-note">{note}</p>
       {game && mode !== "human" && (
         <div className="controller-actions">

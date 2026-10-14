@@ -3,11 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from typing import Any, Awaitable, Callable, cast
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from app.contracts import LLMSettingsRequest
+from app.contracts import LLMSettingsRequest, LLMSettingsResponse
 from app.llm.router import LLMManager, _response_format, create_llm_router, resolve_completion_url
 from app.main import create_app
 from app.sessions import SessionStore
@@ -19,14 +20,22 @@ def make_store(seed: int = 10) -> tuple[SessionStore, str]:
     return store, game_id
 
 
-def config(manager: LLMManager, game_id: str, **kwargs):
-    defaults = {"url": "http://model.test/v1", "model": "test-model", "api_key": None}
+def config(manager: LLMManager, game_id: str, **kwargs: Any) -> LLMSettingsResponse:
+    defaults: dict[str, Any] = {
+        "url": "http://model.test/v1",
+        "model": "test-model",
+        "api_key": None,
+    }
     defaults.update(kwargs)
     return manager.put_settings(game_id, LLMSettingsRequest(**defaults))
 
 
-def mock_client(handler):
-    transport = httpx.MockTransport(handler)
+def mock_client(
+    handler: Callable[[httpx.Request], httpx.Response]
+    | Callable[[httpx.Request], Awaitable[httpx.Response]],
+) -> Callable[..., httpx.AsyncClient]:
+    # Several cancellation tests use async handlers; MockTransport accepts them at runtime.
+    transport = httpx.MockTransport(cast(Any, handler))
     return lambda **kwargs: httpx.AsyncClient(transport=transport, **kwargs)
 
 
@@ -83,7 +92,7 @@ def test_rejects_unsafe_or_unsupported_url(url):
 async def test_wire_contract_and_action_parse():
     store, game_id = make_store()
     initial = store.state(game_id)
-    seen = {}
+    seen: dict[str, Any] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen["url"] = str(request.url)

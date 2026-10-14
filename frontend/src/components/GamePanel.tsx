@@ -2,6 +2,7 @@ import type { Direction, GameState, MoveResult } from "../api/types";
 import { Board } from "./Board";
 import { GameControls } from "./GameControls";
 
+/** Values and callbacks needed to render the primary game workspace. */
 interface GamePanelProps {
   gameId: string | null;
   game: GameState | null;
@@ -13,6 +14,7 @@ interface GamePanelProps {
   onDismissMessage: () => void;
 }
 
+/** Composes the board, score summary, move controls, and session feedback. */
 export function GamePanel({
   gameId,
   game,
@@ -66,6 +68,7 @@ export function GamePanel({
           <strong>{status}</strong>
         </div>
       </div>
+
       <Board
         game={game}
         gameId={gameId}
@@ -73,6 +76,7 @@ export function GamePanel({
         onMove={onMove}
         onNewGame={onNewGame}
       />
+
       <GameControls
         enabled={isHuman}
         legalMoves={game?.legal_moves ?? []}
@@ -92,6 +96,7 @@ export function GamePanel({
           </button>
         </div>
       )}
+
       {game?.reached_2048 && (
         <div className="milestone">
           2048 reached <span>Keep going — the session stays live.</span>

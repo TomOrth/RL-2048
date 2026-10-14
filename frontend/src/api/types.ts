@@ -1,5 +1,10 @@
+/** Direction accepted by board move and controller endpoints. */
 export type Direction = "up" | "down" | "left" | "right";
+
+/** Identifies which actor currently owns moves in a game session. */
 export type ControlMode = "human" | "external" | "builtin";
+
+/** Server-authoritative session snapshot; revisions increase as state changes. */
 export interface GameState {
   id: string;
   revision: number;
@@ -12,10 +17,14 @@ export interface GameState {
   move_count: number;
   control: { mode: ControlMode; paused: boolean };
 }
+
+/** New session snapshot and the seed used to create it. */
 export interface CreateGameResponse {
   state: GameState;
   seed: number;
 }
+
+/** Move outcome and tile paths consumed by the board animation. */
 export interface MoveResult {
   state: GameState;
   moved: boolean;
@@ -30,6 +39,8 @@ export interface MoveResult {
     merged: boolean;
   }[];
 }
+
+/** Persisted move with its before-and-after board snapshots. */
 export interface HistoryMove {
   timestamp: string;
   source: ControlMode;
@@ -42,6 +53,8 @@ export interface HistoryMove {
   revision_before: number;
   revision_after: number;
 }
+
+/** Complete exportable history for one game session. */
 export interface GameHistory {
   schema_version: number;
   game_id: string;
@@ -50,6 +63,8 @@ export interface GameHistory {
   moves: HistoryMove[];
   final_state: GameState;
 }
+
+/** Editable model settings; null or omitted preserves a key, while an empty string clears it. */
 export interface LLMSettings {
   url: string;
   model: string;
@@ -59,10 +74,14 @@ export interface LLMSettings {
   timeout_seconds: number;
   delay_seconds: number;
 }
+
+/** Public settings response, exposing key presence without its secret value. */
 export interface LLMSettingsResponse extends Omit<LLMSettings, "api_key"> {
   resolved_url: string;
   api_key_configured: boolean;
 }
+
+/** Current built-in model activity and most recent result details. */
 export interface LLMStatus {
   configured: boolean;
   running: boolean;
@@ -72,6 +91,8 @@ export interface LLMStatus {
   last_action: Direction | null;
   last_latency_ms: number | null;
 }
+
+/** Result of testing the configured model endpoint. */
 export interface LLMCheckResponse {
   ok: boolean;
   content: string;
