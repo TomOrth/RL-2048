@@ -367,6 +367,7 @@ def make_policy(
     selector_seed: int,
     model_path: Path | None,
     adapter_path: Path | None,
+    device: str = "cuda",
 ) -> Policy:
     """Construct a policy, importing model libraries only for the selected backend.
 
@@ -375,6 +376,7 @@ def make_policy(
         selector_seed: Isolated RNG seed for the random policy.
         model_path: Optional local model path for model evaluation.
         adapter_path: Optional local adapter path for model evaluation.
+        device: Torch accelerator for the HF policy.
 
     Returns:
         A policy implementing the shared legal-action interface.
@@ -391,6 +393,7 @@ def make_policy(
         return HFContinuationPolicy(
             model_path or ROOT / "artifacts/models/qwen3-1.7b-sft-2048",
             adapter_path=adapter_path,
+            device=device,
         )
 
     return MLXPolicy(model_path or ROOT / "artifacts/models/qwen3-1.7b", adapter_path)

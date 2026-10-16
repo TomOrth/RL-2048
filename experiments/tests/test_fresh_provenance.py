@@ -56,7 +56,7 @@ def test_fresh_collection_preparation_and_trainer_source_gate(tmp_path, monkeypa
     )
     evaluator = RewardEvaluator(GreedyPolicy(), RewardConfig(rollouts=2))
 
-    def synthetic_return(board, direction, seed):
+    def synthetic_return(board, direction, seed, *, rollout_index=1):
         # Deterministic evaluator seam: this test checks provenance, not gameplay.
         return float(slide(board, direction)[1] + {"up": 100, "down": 200, "left": 300, "right": 400}[direction])
 

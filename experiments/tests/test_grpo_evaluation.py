@@ -15,22 +15,23 @@ from experiments.grpo.train import make_reward_functions
 from app.engine import legal_moves
 
 
-def test_hf_factory_uses_fused_sft_and_grpo_adapter(monkeypatch):
+@pytest.mark.parametrize("device", ["cuda", "mps"])
+def test_hf_factory_uses_fused_sft_and_grpo_adapter(monkeypatch, device):
     from experiments.grpo import policy
 
     calls = []
 
     class FakeHFPolicy:
-        def __init__(self, model_path, adapter_path=None):
-            calls.append((model_path, adapter_path))
+        def __init__(self, model_path, adapter_path=None, device="cuda"):
+            calls.append((model_path, adapter_path, device))
 
         def choose(self, board, legal, seed=0):
             return legal[0]
 
     monkeypatch.setattr(policy, "HFContinuationPolicy", FakeHFPolicy)
     adapter = Path("runs/grpo-corner/adapter")
-    selected = make_policy("hf", 2048, None, adapter)
-    assert calls == [(ROOT / "artifacts/models/qwen3-1.7b-sft-2048", adapter)]
+    selected = make_policy("hf", 2048, None, adapter, device)
+    assert calls == [(ROOT / "artifacts/models/qwen3-1.7b-sft-2048", adapter, device)]
     result = evaluate_game(selected, seed=42, max_moves=3)
     assert result["moves"] == 3
     assert result["status"] == "capped"

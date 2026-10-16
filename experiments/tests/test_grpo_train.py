@@ -6,6 +6,10 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from experiments.common import ROOT
+from experiments.grpo.config import load_config
 from experiments.grpo.train import (
     _validate_prompt_lengths,
     build_training_objects,
@@ -87,7 +91,8 @@ def test_prompt_length_validation_uses_chat_tokenizer() -> None:
         raise AssertionError("Overlength prompt unexpectedly passed validation")
 
 
-def test_trainer_builder_passes_lora_config_to_trainer_only(tmp_path: Path) -> None:
+@pytest.mark.parametrize("device", ["cuda", "mps"])
+def test_trainer_builder_passes_lora_config_to_trainer_only(tmp_path: Path, device: str) -> None:
     """Construct a mocked fallback trainer with deterministic on-policy settings."""
     class FakeDataset:
         @classmethod
@@ -115,11 +120,13 @@ def test_trainer_builder_passes_lora_config_to_trainer_only(tmp_path: Path) -> N
     config = {
         "backend": "trl", "model_path": "artifacts/models/qwen3-1.7b-sft-2048",
         "run_name": "test", "learning_rate": 5e-6, "max_steps": 1,
-        "num_generations": 2, "gradient_accumulation_steps": 1,
+        "num_generations": 2,
         "max_prompt_length": 8, "max_completion_length": 16,
         "temperature": 1.0, "top_p": 1.0, "beta": 0.0,
         "reward_scale_mode": "none", "logging_steps": 1, "save_steps": 1,
         "save_total_limit": 1, "seed": 7,
+        "device": device, "num_iterations": 2,
+        "per_device_train_batch_size": 1, "gradient_accumulation_steps": 2,
     }
     lora = object()
     modules = {
@@ -138,4 +145,59 @@ def test_trainer_builder_passes_lora_config_to_trainer_only(tmp_path: Path) -> N
     assert "peft_config" not in trainer.kwargs["args"].kwargs
     assert trainer.kwargs["args"].kwargs["generation_kwargs"] == {"do_sample": True}
     assert trainer.kwargs["args"].kwargs["use_vllm"] is False
+    assert trainer.kwargs["args"].kwargs["bf16"] is (device == "cuda")
+    assert trainer.kwargs["args"].kwargs["fp16"] is False
+    assert trainer.kwargs["args"].kwargs["optim"] == "adamw_torch"
+    assert trainer.kwargs["args"].kwargs["num_iterations"] == 2
+    assert trainer.kwargs["args"].kwargs["per_device_train_batch_size"] == 1
+    assert trainer.kwargs["args"].kwargs["use_liger_kernel"] is False
+    assert trainer.kwargs["args"].kwargs["dataloader_pin_memory"] is (device != "mps")
     assert tokenizer.padding_side == "left"
+
+
+def test_mac_configs_share_rewards_and_reject_unsloth_grpo(tmp_path: Path) -> None:
+    """Keep matched upstream TRL runs and fail clearly for unsupported Unsloth."""
+    candidate = load_config(ROOT / "experiments/configs/grpo-trl-mps-corner.json")
+    control = load_config(ROOT / "experiments/configs/grpo-trl-mps-score-only.json")
+    assert candidate["backend"] == "trl" and candidate["device"] == "mps"
+    for key in candidate:
+        if key not in {"reward_condition", "run_name", "adapter_path"}:
+            assert candidate[key] == control[key]
+    candidate["backend"] = "unsloth"
+    config_path = tmp_path / "invalid.json"
+    config_path.write_text(json.dumps(candidate))
+    with pytest.raises(ValueError, match="does not implement GRPOTrainer"):
+        load_config(config_path)
+    candidate["backend"] = "trl"
+    candidate["gradient_accumulation_steps"] = 3
+    config_path.write_text(json.dumps(candidate))
+    with pytest.raises(ValueError, match="divisible"):
+        load_config(config_path)
+
+
+def test_exported_tokenizer_load_preserves_special_ids_without_mutation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Normalize the Transformers 5 list for the pinned Transformers 4 loader."""
+    import sys
+    from types import SimpleNamespace
+    from experiments.grpo.tokenization import load_tokenizer
+
+    original = json.dumps({"extra_special_tokens": ["<|im_start|>", "<|im_end|>"]})
+    config_path = tmp_path / "tokenizer_config.json"
+    config_path.write_text(original)
+    captured: dict[str, Any] = {}
+    tokenizer = object()
+
+    def from_pretrained(path: Path, **kwargs: Any) -> object:
+        assert path == tmp_path
+        captured.update(kwargs)
+        return tokenizer
+
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=from_pretrained)
+    ))
+    assert load_tokenizer(tmp_path) is tokenizer
+    assert captured["extra_special_tokens"] == {}
+    assert captured["additional_special_tokens"] == ["<|im_start|>", "<|im_end|>"]
+    assert config_path.read_text() == original

@@ -486,6 +486,7 @@ def main() -> None:
                         help="Maximum active games/boards per batch-capable policy call")
     parser.add_argument("--model-path", type=Path)
     parser.add_argument("--adapter-path", type=Path)
+    parser.add_argument("--device", choices=("cuda", "mps"), default="cuda", help="HF policy accelerator")
     parser.add_argument("--boards", type=Path, help="Optional canonical .records.jsonl for action agreement")
     parser.add_argument("--board-limit", type=int, default=100)
     parser.add_argument(
@@ -525,14 +526,14 @@ def main() -> None:
         # A fresh selector per seed preserves the existing independent RNG streams.
         for seed in seeds:
             policy = make_policy(
-                args.policy, stable_seed("selector", seed), args.model_path, args.adapter_path
+                args.policy, stable_seed("selector", seed), args.model_path, args.adapter_path, args.device
             )
             result = evaluate_game(policy, seed, args.max_moves)
             results.append(result)
             report_game(result)
     elif seeds:
         policy = make_policy(
-            args.policy, stable_seed("selector", seeds[0]), args.model_path, args.adapter_path
+            args.policy, stable_seed("selector", seeds[0]), args.model_path, args.adapter_path, args.device
         )
         results = evaluate_games(
             policy,
@@ -546,7 +547,7 @@ def main() -> None:
     logger.info("Gameplay finished: %s games.", f"{len(results):,}")
     if args.boards:
         if policy is None:
-            policy = make_policy(args.policy, 2048, args.model_path, args.adapter_path)
+            policy = make_policy(args.policy, 2048, args.model_path, args.adapter_path, args.device)
         agreement = evaluate_boards(
             policy, args.boards, args.board_limit,
             batch_size=args.batch_size,
@@ -603,6 +604,7 @@ def main() -> None:
         report["versions"] = {
             name: importlib.metadata.version(name) for name in ("torch", "transformers", "peft")
         }
+        report["device"] = args.device
         if args.adapter_path:
             report["adapter_sha256"] = file_hash(args.adapter_path / "adapter_model.safetensors")
             report["adapter_config_sha256"] = file_hash(args.adapter_path / "adapter_config.json")

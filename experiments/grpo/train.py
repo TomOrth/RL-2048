@@ -6,6 +6,7 @@ import argparse
 import importlib.metadata
 import json
 import logging
+import math
 import random
 import time
 from collections import defaultdict
@@ -194,19 +195,29 @@ def build_training_objects(
         A trainer and the tokenizer used for chat prompting.
 
     Raises:
-        RuntimeError: If CUDA is unavailable or required dependencies are missing.
+        RuntimeError: If the selected accelerator or dependencies are unavailable.
     """
     if modules is None:
         try:
             import torch
         except ImportError as error:
-            raise RuntimeError("Install the CUDA environment in experiments/grpo before training") from error
-        if not torch.cuda.is_available():
-            raise RuntimeError("GRPO training requires a CUDA-enabled GPU")
-        if not torch.cuda.is_bf16_supported():
-            raise RuntimeError("This GRPO run requires a CUDA GPU with BF16 support")
+            raise RuntimeError("Install experiments/grpo_mps (Mac) or experiments/grpo (CUDA)") from error
+        device = config.get("device", "cuda")
+        if device == "mps":
+            if config["backend"] != "trl":
+                raise RuntimeError("Unsloth does not implement GRPO on MLX; select backend='trl' for MPS")
+            if not torch.backends.mps.is_available():
+                raise RuntimeError("The selected Mac GPU is unavailable: PyTorch MPS is required")
+            model_dtype = torch.float32
+        else:
+            if not torch.cuda.is_available():
+                raise RuntimeError("The selected CUDA GPU is unavailable")
+            if not torch.cuda.is_bf16_supported():
+                raise RuntimeError("This CUDA run requires BF16 support")
+            model_dtype = torch.bfloat16
         torch.manual_seed(config["seed"])
-        torch.cuda.manual_seed_all(config["seed"])
+        if device == "cuda":
+            torch.cuda.manual_seed_all(config["seed"])
 
         peft_config = None
         if config["backend"] == "unsloth":
@@ -237,14 +248,16 @@ def build_training_objects(
         else:
             from datasets import Dataset
             from peft import LoraConfig
-            from transformers import AutoModelForCausalLM, AutoTokenizer
+            from transformers import AutoModelForCausalLM
             from trl import GRPOConfig, GRPOTrainer
+            from experiments.grpo.tokenization import load_tokenizer
 
             model_path = resolve_path(config["model_path"])
-            tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True, use_fast=True)
+            tokenizer = load_tokenizer(model_path)
             model = AutoModelForCausalLM.from_pretrained(
-                model_path, local_files_only=True, torch_dtype=torch.bfloat16,
+                model_path, local_files_only=True, torch_dtype=model_dtype,
                 attn_implementation="sdpa", trust_remote_code=False,
+                device_map=None,
             )
             peft_config = LoraConfig(
                 r=config["lora_rank"], lora_alpha=config["lora_alpha"],
@@ -271,10 +284,10 @@ def build_training_objects(
         "run_name": config["run_name"],
         "learning_rate": config["learning_rate"],
         "max_steps": config["max_steps"],
-        "per_device_train_batch_size": config["num_generations"],
+        "per_device_train_batch_size": config.get("per_device_train_batch_size", config["num_generations"]),
         "gradient_accumulation_steps": config["gradient_accumulation_steps"],
         "num_generations": config["num_generations"],
-        "max_prompt_length": config["max_prompt_length"],
+        "num_iterations": config.get("num_iterations", 1),
         "max_completion_length": config["max_completion_length"],
         "temperature": config["temperature"],
         "top_p": config["top_p"],
@@ -287,7 +300,12 @@ def build_training_objects(
         "disable_dropout": True,
         "repetition_penalty": 1.0,
         "multi_objective_aggregation": "sum_then_normalize",
-        "bf16": True,
+        "bf16": config.get("device", "cuda") == "cuda",
+        "fp16": False,
+        "optim": "adamw_torch",
+        "use_liger_kernel": False,
+        "torch_compile": False,
+        "dataloader_pin_memory": config.get("device", "cuda") != "mps",
         "gradient_checkpointing": True,
         "logging_steps": config["logging_steps"],
         "save_steps": config["save_steps"],
@@ -308,6 +326,8 @@ def build_training_objects(
         processing_class=tokenizer,
         peft_config=peft_config if config["backend"] == "trl" else None,
     )
+    if modules is None and trainer.accelerator.device.type != config.get("device", "cuda"):
+        raise RuntimeError(f"Requested {config.get('device', 'cuda')}, got {trainer.accelerator.device}")
     return trainer, tokenizer
 
 
@@ -410,16 +430,48 @@ def _validate_prompt_lengths(tokenizer: Any, rows: list[dict[str, Any]], limit: 
             )
 
 
+def verify_saved_adapter(model: Any, adapter_path: Path) -> dict[str, Any]:
+    """Check saved PEFT tensors against the trained model before it is released.
+
+    Args:
+        model: Trained PEFT model with only LoRA parameters trainable.
+        adapter_path: Directory written by the upstream trainer.
+
+    Returns:
+        Exact roundtrip verification and saved tensor count.
+
+    Raises:
+        RuntimeError: If tensor keys or values differ from the trained adapter.
+    """
+    import torch
+    from peft import get_peft_model_state_dict
+    from safetensors.torch import load_file
+
+    expected = get_peft_model_state_dict(model)
+    saved = load_file(str(adapter_path / "adapter_model.safetensors"), device="cpu")
+    if set(saved) != set(expected):
+        raise RuntimeError("Saved PEFT adapter tensor names differ from the trained model")
+    if any(not torch.equal(value.detach().cpu(), saved[name]) for name, value in expected.items()):
+        raise RuntimeError("Saved PEFT adapter tensors differ from the trained model")
+    return {"exact_tensor_match": True, "tensor_count": len(saved)}
+
+
 def main() -> None:
-    """Validate inputs and optionally train a CUDA GRPO adapter."""
+    """Validate inputs and train upstream TRL on MPS or CUDA."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("experiments/configs/grpo-corner.json"))
     parser.add_argument("--preflight-only", action="store_true", help="Validate local inputs without importing ML libraries")
+    parser.add_argument("--max-steps", type=int, help="Override optimizer steps for a short verification run")
+    parser.add_argument("--output", type=Path, help="Override run directory; existing directories are rejected")
     args = parser.parse_args()
     config = load_config(args.config)
+    if args.max_steps is not None:
+        if args.max_steps < 1:
+            parser.error("--max-steps must be positive")
+        config["max_steps"] = args.max_steps
     model_path = resolve_path(config["model_path"])
     reward_data = resolve_path(config["reward_data"])
-    output_path = resolve_path(config["adapter_path"])
+    output_path = args.output.resolve() if args.output else resolve_path(config["adapter_path"])
     if not model_path.is_dir():
         raise FileNotFoundError(f"Local SFT model directory not found: {model_path}")
     model_artifact = validate_model_artifact(model_path)
@@ -434,6 +486,8 @@ def main() -> None:
         "prompt_sha256": file_hash(reward_data / "prompts.jsonl"),
         "reward_table_sha256": file_hash(reward_data / "reward_table.jsonl"),
         "model_artifact": model_artifact,
+        "training_backend": config["backend"],
+        "requested_device": config["device"],
         "model_hash_status": "checkpoint shards are structurally verified; SHA-256 is computed only for a real training run",
     }
     if args.preflight_only:
@@ -483,17 +537,43 @@ def main() -> None:
         tables, config["invalid_penalty"], reward_field, audit_path,
     ))
     try:
-        trainer, _ = build_training_objects(
+        trainer, tokenizer = build_training_objects(
             config, make_dataset_rows(prompts), reward_functions, output_path
         )
         install_behavior_likelihood_recorder(
             trainer, make_dataset_rows(prompts), output_path / "behavior_logprobs.jsonl"
         )
+        run["runtime"] = {
+            "trainer_class": f"{type(trainer).__module__}.{type(trainer).__name__}",
+            "device": str(trainer.accelerator.device),
+            "dtype": str(next(trainer.model.parameters()).dtype),
+            "optimizer": str(trainer.args.optim),
+        }
+        initial_adapter = {
+            name: value.detach().float().cpu().clone()
+            for name, value in trainer.model.named_parameters() if value.requires_grad
+        }
+        if not initial_adapter or any("lora_" not in name for name in initial_adapter):
+            raise RuntimeError("Expected a frozen SFT model with trainable GRPO LoRA parameters only")
         run["status"] = "running"
         write_json(output_path / "run.json", run)
         started = time.perf_counter()
         trainer.train()
         trainer.save_model(str(output_path / "adapter"))
+        tokenizer.save_pretrained(str(output_path / "adapter"))
+        delta_squared = sum(
+            float(((value.detach().float().cpu() - initial_adapter[name]) ** 2).sum().item())
+            for name, value in trainer.model.named_parameters() if name in initial_adapter
+        )
+        if not math.isfinite(delta_squared):
+            raise RuntimeError("The trained LoRA contains a non-finite parameter update")
+        run["adapter_update"] = {
+            "parameter_tensors": len(initial_adapter),
+            "delta_l2": delta_squared ** 0.5,
+            "nonzero": delta_squared > 0,
+        }
+        run["training_metrics"] = trainer.state.log_history
+        run["adapter_save_verification"] = verify_saved_adapter(trainer.model, output_path / "adapter")
         run["status"] = "completed"
         run["elapsed_seconds"] = time.perf_counter() - started
     except Exception as error:
@@ -504,6 +584,9 @@ def main() -> None:
         raise
     finally:
         write_json(output_path / "run.json", run)
+    print(json.dumps({"status": run["status"], "runtime": run["runtime"],
+                      "adapter_update": run["adapter_update"],
+                      "adapter_save_verification": run["adapter_save_verification"]}, indent=2))
 
 
 def _has_distribution(name: str) -> bool:

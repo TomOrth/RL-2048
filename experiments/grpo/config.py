@@ -43,6 +43,14 @@ def load_config(path: Path) -> dict[str, Any]:
         raise ValueError(f"Missing GRPO config keys: {', '.join(sorted(missing))}")
     if config["backend"] not in ("unsloth", "trl"):
         raise ValueError("backend must be 'unsloth' or 'trl'")
+    config.setdefault("device", "cuda")
+    if config["device"] not in ("cuda", "mps"):
+        raise ValueError("device must be 'cuda' or 'mps'")
+    if config["device"] == "mps" and config["backend"] == "unsloth":
+        raise ValueError(
+            "Unsloth's Apple Silicon backend does not implement GRPOTrainer; "
+            "use backend='trl', device='mps' for upstream TRL on Mac"
+        )
     if config["reward_condition"] not in ("score+corner", "score-only"):
         raise ValueError("reward_condition must be 'score+corner' or 'score-only'")
     if config.get("expected_prompt_source") not in (None, "openenv_fresh_games", "sft_expert_decisions"):
@@ -53,6 +61,12 @@ def load_config(path: Path) -> dict[str, Any]:
                 "gradient_accumulation_steps", "logging_steps", "save_steps", "save_total_limit"):
         if type(config[key]) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
+    for key in ("per_device_train_batch_size", "num_iterations"):
+        if key in config and (type(config[key]) is not int or config[key] < 1):
+            raise ValueError(f"{key} must be a positive integer")
+    batch_size = config.get("per_device_train_batch_size", config["num_generations"])
+    if batch_size * config["gradient_accumulation_steps"] % config["num_generations"]:
+        raise ValueError("Training batch size times gradient accumulation must be divisible by num_generations")
     if config["reward_scale_mode"] not in ("group", "batch", "none"):
         raise ValueError("reward_scale_mode must be group, batch, or none")
     for key in ("learning_rate", "temperature", "invalid_penalty", "beta", "lora_dropout", "top_p"):

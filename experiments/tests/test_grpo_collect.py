@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from experiments.grpo.collect import collect, generate_training_seeds
+from experiments.common import ROOT
+from experiments.grpo.collect import GreedyPolicy, _default_policy, collect, generate_training_seeds
 from experiments.grpo.prepare import verify_manifest_role
 from experiments.openenv.game import Game2048
 
@@ -42,6 +45,7 @@ def _small_game_collect(output: Path) -> dict[str, Any]:
         max_moves=12,
         seed=321,
         policy_name="greedy",
+        exploration_game_fraction=0.0,
         environment_factory=lambda max_moves: Game2048(max_moves=max_moves),
     )
 
@@ -84,6 +88,35 @@ def test_existing_output_is_rejected(tmp_path: Path) -> None:
     output.mkdir()
     with pytest.raises(FileExistsError):
         collect(output, policy_name="greedy")
+
+
+def test_mlx_collection_loads_sft_by_default_and_accepts_updated_adapter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """The Mac collection path warm-starts from SFT and records custom checkpoints."""
+    loaded: list[dict[str, Path]] = []
+
+    def factory(**kwargs: Path) -> GreedyPolicy:
+        loaded.append(kwargs)
+        return GreedyPolicy()
+
+    monkeypatch.setitem(
+        sys.modules, "experiments.grpo.mlx_policy", SimpleNamespace(MLXContinuationPolicy=factory)
+    )
+    _default_policy("mlx", None)
+    assert loaded == [{
+        "model_path": ROOT / "artifacts/models/qwen3-1.7b",
+        "adapter_path": ROOT / "runs/sft-pilot",
+    }]
+    model_path, adapter_path = tmp_path / "base", tmp_path / "updated"
+    result = collect(
+        tmp_path / "mlx", games=1, max_moves=3, policy_name="mlx",
+        model_path=model_path, adapter_path=adapter_path,
+        environment_factory=lambda max_moves: Game2048(max_moves=max_moves),
+    )
+    assert loaded[-1] == {"model_path": model_path, "adapter_path": adapter_path}
+    assert result["collection"]["policy"] == "mlx"
+    assert result["collection"]["games_failed"] == 0
 
 
 def test_failed_episodes_are_preserved_even_without_training_rows(tmp_path: Path) -> None:

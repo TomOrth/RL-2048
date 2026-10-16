@@ -13,7 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
 
-from experiments.common import ROOT, configure_logging, file_hash, git_state, stable_seed, write_json
+from experiments.common import ROOT, configure_logging, file_hash, git_state, write_json
 from app import engine
 from app.engine import legal_moves
 from app.prompts import PROMPT_VERSION, SYSTEM_PROMPT, messages
@@ -26,6 +26,8 @@ from experiments.grpo.rewards import (
     estimate_score_scale,
 )
 from experiments.types import Board, Direction
+from experiments.grpo.sampling import SAMPLING_VERSION, select_records
+from experiments.grpo.progress import RewardProgress
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +150,7 @@ def prepare_reward_data(
     z_threshold: float = 2.0,
     continuation_factory: str | None = None,
     continuation_config_sha256: str | None = None,
+    progress: bool = True,
 ) -> dict[str, Any]:
     """Build frozen Q/reward rows and GRPO prompt rows from training records.
 
@@ -172,6 +175,7 @@ def prepare_reward_data(
         z_threshold: Paired-uncertainty multiplier for reliable gaps.
         continuation_factory: Optional import path used to construct the policy.
         continuation_config_sha256: Hash of canonical continuation factory kwargs.
+        progress: Show tqdm in interactive terminals; plain-text updates remain enabled.
 
     Returns:
         Frozen run manifest.
@@ -201,26 +205,23 @@ def prepare_reward_data(
     calibration_pool = list(train_records) + list(development_records or [])
     for index, record in enumerate(calibration_pool):
         _validate_record(record, f"calibration record {index}")
-    # Exact-board duplicates share one entry; preserve deterministic provenance labels.
-    unique: dict[str, dict[str, Any]] = {}
-    for row in calibration_pool:
-        unique.setdefault(board_hash(row["board"]), row)
-    selected = sorted(
-        unique.items(), key=lambda item: (stable_seed(calibration_seed, "calibration", item[0]), item[0])
-    )[:calibration_size]
+    calibration_selection = select_records(calibration_pool, calibration_size, calibration_seed)
+    selected = [(board_hash(row["board"]), row) for row in calibration_selection["records"]]
     if not selected:
-        raise ValueError("No distinct boards available for calibration")
+        raise ValueError("No distinct boards with at least two legal moves available for calibration")
 
     train_selection = _select_training_records(train_records, train_limit, calibration_seed)
     selected_train = train_selection["records"]
+    if not selected_train:
+        raise ValueError("No distinct training boards with at least two legal moves available")
 
     started = time.perf_counter()
     calibration_results: list[dict[Direction, RewardResult]] = []
     calibration_rows = []
     for calibration_index, (digest, record) in enumerate(selected, 1):
-        actions = evaluator.evaluate_board(record["board"], scale=1.0)
-        logger.info("Calibration boards %s/%s; elapsed %.1f min", calibration_index,
-                    len(selected), (time.perf_counter() - started) / 60)
+        with RewardProgress(evaluator, "Calibration", calibration_index, len(selected),
+                            len(legal_moves(record["board"])), progress=progress):
+            actions = evaluator.evaluate_board(record["board"], scale=1.0)
         calibration_results.append(actions)
         calibration_rows.append({
             "board_hash": digest,
@@ -245,7 +246,9 @@ def prepare_reward_data(
         legal = legal_moves(board)
         digest = board_hash(board)
         if digest not in reward_rows:
-            actions = evaluator.evaluate_board(board, scale=scale)
+            with RewardProgress(evaluator, "Training rewards", train_index, len(selected_train),
+                                len(legal), progress=progress):
+                actions = evaluator.evaluate_board(board, scale=scale)
             reward_rows[digest] = {
                 "board_hash": digest,
                 "board": board,
@@ -269,8 +272,6 @@ def prepare_reward_data(
             "messages": messages(board, legal),
             "legal_moves": legal,
         })
-        logger.info("Reward prompts %s/%s; elapsed %.1f min", train_index,
-                    len(selected_train), (time.perf_counter() - started) / 60)
 
     provenance_sources = []
     for role, source, manifest_path in (
@@ -294,6 +295,7 @@ def prepare_reward_data(
     source_hashes = {
         "rewards.py": file_hash(Path(__file__).with_name("rewards.py")),
         "prepare.py": file_hash(Path(__file__)),
+        "sampling.py": file_hash(Path(__file__).with_name("sampling.py")),
         "engine.py": file_hash(Path(engine.__file__)),
         "prompts.py": file_hash(Path(__file__).resolve().parents[2] / "backend/app/prompts.py"),
         "reward_design.md": file_hash(Path(__file__).resolve().parents[2] / "docs/grpo-reward-design.md"),
@@ -334,6 +336,7 @@ def prepare_reward_data(
             "candidate_train_rows": len(train_records),
             "candidate_development_rows": len(development_records or []),
             "selected_board_count": len(selected),
+            "selection": calibration_selection["diagnostics"],
             "selected_boards": [
                 {"board_hash": digest,
                  "source_split": _record_split(row, train_records, development_records)}
@@ -346,7 +349,8 @@ def prepare_reward_data(
             "selected_rows": len(selected_train),
             "limit": train_limit,
             "selection_seed": calibration_seed,
-            "selection_policy": "lowest stable SHA-256 priority over game_id, move_number, and board hash",
+            "selection_policy": SAMPLING_VERSION,
+            "diagnostics": train_selection["diagnostics"],
             "selected_record_ids": train_selection["record_ids"],
             "reduced": len(selected_train) < len(train_records),
         },
@@ -386,32 +390,17 @@ def _records_hash(records: list[dict[str, Any]]) -> str:
 def _select_training_records(
     records: list[dict[str, Any]], limit: int | None, seed: int
 ) -> dict[str, Any]:
-    """Choose a fixed, reproducible subset and retain source order.
+    """Choose a fixed subset balancing game, occupancy, tile, and stage coverage.
 
     Args:
         records: Complete verified training rows.
         limit: Maximum selected count, or ``None`` for all rows.
-        seed: Seed mixed into stable row priorities.
+        seed: Seed mixed into stable tie-breaking priorities.
 
     Returns:
         Selected records and their auditable identifiers.
     """
-    ranked = sorted(
-        range(len(records)),
-        key=lambda index: (
-            stable_seed(seed, "grpo-train-limit", records[index]["game_id"],
-                        records[index]["move_number"], board_hash(records[index]["board"])),
-            records[index]["game_id"], records[index]["move_number"],
-        ),
-    )
-    indices = set(ranked[:limit] if limit is not None else ranked)
-    chosen = [record for index, record in enumerate(records) if index in indices]
-    identifiers = [
-        {"game_id": record["game_id"], "move_number": record["move_number"],
-         "board_hash": board_hash(record["board"])}
-        for record in chosen
-    ]
-    return {"records": chosen, "record_ids": identifiers}
+    return select_records(records, limit, seed)
 
 
 def _validate_record(record: Any, context: str) -> None:
@@ -488,6 +477,8 @@ def main() -> None:
     parser.add_argument("--corner-weight", type=float, default=0.10)
     parser.add_argument("--snake-weight", type=float, default=0.0)
     parser.add_argument("--emptiness-weight", type=float, default=0.0)
+    parser.add_argument("--no-progress", action="store_true",
+                        help="Disable terminal progress bars; retain plain-text progress updates")
     args = parser.parse_args()
 
     verify_manifest_role(args.train_records, args.train_manifest, "train")
@@ -506,9 +497,10 @@ def main() -> None:
         corner_weight=args.corner_weight,
         snake_weight=args.snake_weight, emptiness_weight=args.emptiness_weight,
     )
+    logger.info("Loading frozen continuation policy: %s", args.continuation_factory)
     continuation = _load_factory(args.continuation_factory, args.continuation_kwargs)
+    logger.info("Continuation policy loaded; preparing frozen rewards")
     evaluator = RewardEvaluator(continuation, config, continuation_id=args.continuation_id)
-    calibration_records = train_records + (development_records or [])
     result = prepare_reward_data(
         train_records, evaluator, args.output, development_records=development_records,
         train_source=args.train_records, train_manifest=args.train_manifest,
@@ -517,13 +509,25 @@ def main() -> None:
         calibration_size=args.calibration_size, calibration_seed=args.calibration_seed,
         train_limit=args.train_limit,
         min_reliable_gaps=args.min_reliable_gaps, z_threshold=args.z_threshold,
+        progress=not args.no_progress,
         continuation_factory=args.continuation_factory,
         continuation_config_sha256=hashlib.sha256(
             json.dumps(json.loads(args.continuation_kwargs), sort_keys=True,
                        separators=(",", ":")).encode()
         ).hexdigest(),
     )
-    print(json.dumps({"outputs": result["outputs"], "scale": result["score_scale"]["scale"]}, indent=2))
+    diagnostics = result["training_selection"]["diagnostics"]
+    coverage = diagnostics["selected_coverage"]
+    print(json.dumps({
+        "outputs": result["outputs"], "scale": result["score_scale"]["scale"],
+        "training_selection": {
+            "rows": diagnostics["selected_rows"], "games": len(coverage["games"]),
+            "duplicate_source_rows": diagnostics["duplicate_eligible_rows"],
+            "single_action_rows_excluded": diagnostics["single_action_rows_excluded"],
+            "shortfall": diagnostics["shortfall"], "empty_cells": coverage["empty_cells"],
+            "max_tile": coverage["max_tile"],
+        },
+    }, indent=2))
 
 
 if __name__ == "__main__":

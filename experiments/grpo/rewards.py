@@ -5,11 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from random import Random
 from statistics import mean, median, stdev
-from typing import Protocol
+from typing import Literal, Protocol
 
 from experiments.common import stable_seed
 from experiments.types import Board, Direction
@@ -30,6 +30,27 @@ class ValueEstimator(Protocol):
 
     def __call__(self, board: Board) -> float:
         """Return the estimated future score from ``board``."""
+
+
+@dataclass(frozen=True)
+class RolloutProgress:
+    """Report rollout work without changing reward inputs or random streams.
+
+    Attributes:
+        kind: Start, move, successful completion, or cached action result.
+        direction: Fixed first action whose continuation is being evaluated.
+        rollout: One-based sample index; the last sample index for cache hits.
+        rollouts: Number of samples for the fixed first action.
+        moves: Moves including the fixed first action, when available.
+        score: Accumulated score gain or final estimated return, when available.
+    """
+
+    kind: Literal["start", "move", "complete", "cached"]
+    direction: Direction
+    rollout: int
+    rollouts: int
+    moves: int | None = None
+    score: float | None = None
 
 
 @dataclass(frozen=True)
@@ -150,6 +171,7 @@ class RewardEvaluator:
         *,
         continuation_id: str = "unspecified-continuation",
         value_estimator: ValueEstimator | None = None,
+        progress_callback: Callable[[RolloutProgress], None] | None = None,
     ) -> None:
         """Create an evaluator bound to a fixed continuation policy.
 
@@ -158,6 +180,7 @@ class RewardEvaluator:
             config: Rollout and reward settings.
             continuation_id: Stable human-readable model/policy identifier.
             value_estimator: Required only when ``config.horizon`` truncates live games.
+            progress_callback: Optional observer for rollout work and cache reuse.
 
         Raises:
             ValueError: If an explicit cutoff lacks a value estimator.
@@ -168,6 +191,7 @@ class RewardEvaluator:
             raise ValueError("An explicit rollout horizon requires a value estimator")
         self.continuation_id = continuation_id
         self.value_estimator = value_estimator
+        self.progress_callback = progress_callback
         self._q_cache: dict[tuple[object, ...], tuple[float, ...]] = {}
 
     def rollout_seeds(self, board: Board) -> tuple[int, ...]:
@@ -222,15 +246,30 @@ class RewardEvaluator:
         key = (tuple(value for row in board for value in row), direction, seeds,
                self.config.horizon, self.config.max_moves, self.continuation_id)
         if key not in self._q_cache:
-            self._q_cache[key] = tuple(self._rollout(board, direction, seed) for seed in seeds)
+            samples = []
+            for index, seed in enumerate(seeds, 1):
+                self._report(RolloutProgress("start", direction, index, len(seeds), moves=0, score=0.0))
+                value = self._rollout(board, direction, seed, rollout_index=index)
+                samples.append(value)
+                self._report(RolloutProgress("complete", direction, index, len(seeds), score=value))
+            self._q_cache[key] = tuple(samples)
+        else:
+            self._report(RolloutProgress("cached", direction, len(seeds), len(seeds)))
         return self._q_cache[key]
 
-    def _rollout(self, board: Board, direction: Direction, seed: int) -> float:
+    def _report(self, event: RolloutProgress) -> None:
+        """Notify an optional progress observer without consuming game randomness."""
+        if self.progress_callback is not None:
+            self.progress_callback(event)
+
+    def _rollout(self, board: Board, direction: Direction, seed: int, *, rollout_index: int = 1) -> float:
         current, first_delta, _ = slide(board, direction)
         total = float(first_delta)
         rng = Random(seed)
         spawn_tile(current, rng)
         moves = 1
+        if self.progress_callback is not None:
+            self._report(RolloutProgress("move", direction, rollout_index, self.config.rollouts, moves, total))
 
         while legal_moves(current):
             if self.config.horizon is not None and moves >= self.config.horizon:
@@ -257,6 +296,8 @@ class RewardEvaluator:
             total += delta
             spawn_tile(current, rng)
             moves += 1
+            if self.progress_callback is not None:
+                self._report(RolloutProgress("move", direction, rollout_index, self.config.rollouts, moves, total))
         return total
 
 

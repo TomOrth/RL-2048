@@ -65,7 +65,7 @@ def test_rollout_seed_set_is_board_stable_and_shared_between_directions():
     evaluator = RewardEvaluator(FixedPolicy(), RewardConfig(rollouts=4, max_moves=4))
     seeds_seen: list[int] = []
 
-    def capture_seed(board: Board, direction: Direction, seed: int) -> float:
+    def capture_seed(board: Board, direction: Direction, seed: int, *, rollout_index: int = 1) -> float:
         seeds_seen.append(seed)
         return float(slide(board, direction)[1])
 
