@@ -24,3 +24,14 @@ wandb/
 *.safetensors
 *.pt
 *.pth
+
+# Local experiment exports, trainer logs and checkpoint bundles
+/fireworks-training-runs/
+/docs/figures/
+/results/
+/outputs/
+checkpoint-*/
+*.ckpt
+*.gguf
+pytorch_model*.bin
+events.out.tfevents.*
