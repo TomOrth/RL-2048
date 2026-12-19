@@ -318,7 +318,7 @@ class MLXContinuationPolicy:
         # Reuse the evaluator's cached system prompt and candidate prefix path:
         # collection can make thousands of choices, so a full 600-token prompt
         # prefill for every candidate would be needlessly expensive.
-        from experiments.evaluation.policies import MLXPolicy
+        from experiments.evaluation.mlx_policy import MLXPolicy
 
         self._policy = MLXPolicy(self.model_path, self.adapter_path)
         self.model = self._policy.model

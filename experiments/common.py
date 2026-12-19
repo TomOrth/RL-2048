@@ -1,4 +1,4 @@
-"""Explicit access to the shared game engine from experiment entry points."""
+"""Shared logging, reproducibility metadata and file utilities."""
 
 from __future__ import annotations
 
@@ -10,10 +10,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from experiments import ROOT as ROOT
 from experiments.types import GitState
-
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "backend"))
 
 
 def configure_logging() -> None:

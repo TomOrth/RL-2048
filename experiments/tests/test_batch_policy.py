@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from experiments.evaluation.policies import MLXPolicy
+from experiments.evaluation.mlx_policy import MLXPolicy
 from experiments.types import Board, Direction
 
 

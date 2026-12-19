@@ -13,285 +13,20 @@ from pathlib import Path
 from typing import Any, cast
 
 from experiments.common import file_hash, git_state, write_json
-from experiments.grpo.config import hash_weights, resolve_path, validate_reward_inputs
+from experiments.grpo.config import hash_weights, resolve_path
+from experiments.grpo.mlx_inputs import (
+    collector_seeds,
+    load_config,
+    preflight,
+    validate_inputs,
+)
+from experiments.grpo.mlx_objective import (
+    center_rewards,
+    log_softmax,
+    mlx_categorical_grpo_loss,
+    sample_actions,
+)
 from experiments.types import Board, Direction
-
-
-def load_config(path: Path) -> dict[str, Any]:
-    """Load and validate one MLX GRPO run configuration.
-
-    Args:
-        path: JSON configuration path.
-
-    Returns:
-        Validated configuration mapping.
-
-    Raises:
-        ValueError: If a required value or supported setting is invalid.
-    """
-    value = json.loads(path.read_text())
-    if not isinstance(value, dict):
-        raise ValueError("MLX GRPO config must be a JSON object")
-    config = cast(dict[str, Any], value)
-    required = {
-        "model_path", "sft_adapter_path", "adapter_path", "reward_data",
-        "expected_prompt_source", "reward_condition", "run_name", "seed",
-        "num_generations", "max_steps", "learning_rate", "temperature",
-        "reward_scale_mode", "beta", "clip_epsilon", "max_seq_length",
-        "max_grad_norm", "dtype", "save_steps", "logging_steps",
-    }
-    missing = required - config.keys()
-    if missing:
-        raise ValueError(f"Missing MLX GRPO config keys: {', '.join(sorted(missing))}")
-    if config["expected_prompt_source"] != "openenv_fresh_games":
-        raise ValueError("Native MLX GRPO requires fresh OpenEnv training games")
-    if config["reward_condition"] not in ("score+corner", "score-only"):
-        raise ValueError("reward_condition must be score+corner or score-only")
-    if config["reward_scale_mode"] not in ("none", "group", "batch"):
-        raise ValueError("reward_scale_mode must be none, group, or batch")
-    if config["dtype"] != "float32":
-        raise ValueError("Native MLX GRPO currently requires float32 to match evaluation")
-    config.setdefault("num_iterations", 2)
-    int_fields = ("seed", "num_generations", "max_steps", "max_seq_length", "save_steps", "logging_steps")
-    for field in int_fields:
-        if type(config[field]) is not int or config[field] < 1:
-            raise ValueError(f"{field} must be a positive integer")
-    if type(config["num_iterations"]) is not int or config["num_iterations"] < 1:
-        raise ValueError("num_iterations must be a positive integer")
-    if config["num_generations"] < 2:
-        raise ValueError("num_generations must be at least 2")
-    float_fields = ("learning_rate", "temperature", "beta", "clip_epsilon", "max_grad_norm")
-    for field in float_fields:
-        value = config[field]
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-            raise ValueError(f"{field} must be finite")
-    if config["learning_rate"] <= 0 or config["temperature"] <= 0:
-        raise ValueError("learning_rate and temperature must be positive")
-    if config["beta"] < 0 or not 0 < config["clip_epsilon"] < 1 or config["max_grad_norm"] <= 0:
-        raise ValueError("beta must be nonnegative; clip_epsilon in (0, 1); max_grad_norm positive")
-    for field in ("model_path", "sft_adapter_path", "adapter_path", "reward_data", "run_name"):
-        if not isinstance(config[field], str) or not config[field]:
-            raise ValueError(f"{field} must be a nonempty path/name")
-    return config
-
-
-def log_softmax(scores: list[float], temperature: float) -> list[float]:
-    """Compute stable categorical log probabilities over legal actions.
-
-    Args:
-        scores: Complete-candidate sequence log likelihoods, in legal order.
-        temperature: Positive action-level sampling temperature.
-
-    Returns:
-        Normalized log probabilities across the supplied candidates.
-    """
-    if not scores or temperature <= 0:
-        raise ValueError("At least one action and a positive temperature are required")
-    scaled = [score / temperature for score in scores]
-    maximum = max(scaled)
-    normalizer = maximum + math.log(sum(math.exp(value - maximum) for value in scaled))
-    return [value - normalizer for value in scaled]
-
-
-def mlx_categorical_logprobs(scores: Any, temperature: float) -> Any:
-    """Normalize differentiable MLX candidate scores into an exact action policy.
-
-    Args:
-        scores: MLX vector of complete legal-action candidate log likelihoods.
-        temperature: Positive action-level sampling temperature.
-
-    Returns:
-        Differentiable MLX log probabilities over all candidate actions.
-    """
-    import mlx.core as mx
-
-    if temperature <= 0:
-        raise ValueError("Action temperature must be positive")
-    scaled = scores / temperature
-    return scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
-
-
-def mlx_categorical_grpo_loss(
-    scores: Any,
-    selected_indices: list[int],
-    old_log_probs: list[float],
-    advantages: list[float],
-    *,
-    temperature: float,
-    clip_epsilon: float,
-    beta: float = 0.0,
-    reference_log_probs: Any = None,
-) -> Any:
-    """Compute differentiable clipped PPO loss over complete legal actions.
-
-    Args:
-        scores: Current complete-candidate sequence log likelihoods for every legal action.
-        selected_indices: Sampled action indices, including duplicate draws.
-        old_log_probs: Frozen behavior categorical log probability for each draw.
-        advantages: Frozen centered advantage for each draw.
-        temperature: Action-policy temperature used for current and behavior policies.
-        clip_epsilon: PPO action-probability ratio clipping radius.
-        beta: Weight for exact categorical KL to a frozen reference distribution.
-        reference_log_probs: Frozen full legal-action categorical log probabilities.
-
-    Returns:
-        Differentiable scalar loss.
-
-    Raises:
-        ValueError: If sample vectors are inconsistent or a configured KL lacks reference values.
-    """
-    import mlx.core as mx
-
-    if not (len(selected_indices) == len(old_log_probs) == len(advantages)) or not selected_indices:
-        raise ValueError("PPO sample vectors must have equal nonzero lengths")
-    if beta < 0:
-        raise ValueError("KL beta must be nonnegative")
-    if beta > 0 and reference_log_probs is None:
-        raise ValueError("A frozen reference distribution is required when beta is positive")
-    current = mlx_categorical_logprobs(scores, temperature)
-    indices = mx.array(selected_indices)
-    selected_current = mx.take(current, indices, axis=0)
-    old = mx.array(old_log_probs, dtype=mx.float32)
-    advantage_array = mx.array(advantages, dtype=mx.float32)
-    ratio = mx.exp(selected_current - old)
-    clipped = mx.clip(ratio, 1 - clip_epsilon, 1 + clip_epsilon)
-    loss = -mx.mean(mx.minimum(ratio * advantage_array, clipped * advantage_array))
-    if beta > 0:
-        probs = mx.exp(current)
-        kl = mx.sum(probs * (current - reference_log_probs))
-        loss = loss + beta * kl
-    return loss
-
-
-def sample_actions(log_probs: list[float], samples: int, rng: random.Random) -> list[int]:
-    """Sample legal-action indices with replacement from their exact policy.
-
-    Args:
-        log_probs: Categorical log probabilities over all legal candidates.
-        samples: Number of same-state policy draws.
-        rng: Dedicated seeded random generator.
-
-    Returns:
-        Sampled candidate indices, with duplicates preserved.
-    """
-    if samples < 1 or not log_probs:
-        raise ValueError("samples and legal-action count must be positive")
-    weights = [math.exp(value) for value in log_probs]
-    return rng.choices(range(len(weights)), weights=weights, k=samples)
-
-
-def center_rewards(rewards: list[float], mode: str) -> list[float]:
-    """Center same-board rewards and optionally normalize their spread.
-
-    Args:
-        rewards: Summed candidate reward for each sampled action.
-        mode: none, group, or batch scaling.
-
-    Returns:
-        Centered advantages; with one prompt, batch and group scales coincide.
-    """
-    if not rewards:
-        raise ValueError("At least one sampled reward is required")
-    if mode not in ("none", "group", "batch"):
-        raise ValueError("Unknown reward scaling mode")
-    mean = statistics.fmean(rewards)
-    centered = [reward - mean for reward in rewards]
-    if mode == "none":
-        return centered
-    # One board is deliberately processed per optimizer step, so batch=group.
-    std = math.sqrt(statistics.fmean(value * value for value in centered))
-    return [value / std for value in centered] if std > 0 else centered
-
-
-def clipped_surrogate(
-    current_log_probs: list[float],
-    old_log_probs: list[float],
-    advantages: list[float],
-    clip_epsilon: float,
-) -> float:
-    """Evaluate a sequence-level PPO clipped surrogate for categorical actions.
-
-    Args:
-        current_log_probs: Current categorical log probabilities for sampled actions.
-        old_log_probs: Recorded behavior probabilities from before the update.
-        advantages: Group-centered summed-reward advantages.
-        clip_epsilon: PPO ratio clipping radius.
-
-    Returns:
-        Negative mean clipped policy objective.
-    """
-    if not (len(current_log_probs) == len(old_log_probs) == len(advantages)) or not advantages:
-        raise ValueError("PPO vectors must have equal nonzero lengths")
-    losses = []
-    for current, old, advantage in zip(current_log_probs, old_log_probs, advantages, strict=True):
-        ratio = math.exp(current - old)
-        clipped_ratio = min(1 + clip_epsilon, max(1 - clip_epsilon, ratio))
-        losses.append(-min(ratio * advantage, clipped_ratio * advantage))
-    return statistics.fmean(losses)
-
-
-def categorical_kl(current_log_probs: list[float], reference_log_probs: list[float]) -> float:
-    """Compute exact KL(current || frozen-reference) over legal actions."""
-    if len(current_log_probs) != len(reference_log_probs) or not current_log_probs:
-        raise ValueError("Current and reference distributions must have equal nonzero lengths")
-    return sum(
-        math.exp(current) * (current - reference)
-        for current, reference in zip(current_log_probs, reference_log_probs, strict=True)
-    )
-
-
-def _model_artifact(model_path: Path) -> dict[str, Any]:
-    """Validate the local MLX-compatible SFT model without importing MLX."""
-    required = ("config.json", "model.safetensors.index.json", "tokenizer.json", "source.json")
-    for name in required:
-        if not (model_path / name).is_file():
-            raise FileNotFoundError(f"Required local model file is missing: {model_path / name}")
-    source = json.loads((model_path / "source.json").read_text())
-    config = json.loads((model_path / "config.json").read_text())
-    index = json.loads((model_path / "model.safetensors.index.json").read_text())
-    if config.get("model_type") != "qwen3" or "Qwen3ForCausalLM" not in config.get("architectures", []):
-        raise ValueError("MLX GRPO currently supports the local Qwen3 fused checkpoint")
-    weights = index.get("weight_map")
-    if not isinstance(weights, dict) or not weights:
-        raise ValueError("Safetensors index is missing a weight map")
-    shards = sorted({str(name) for name in weights.values()})
-    if any(not (model_path / name).is_file() for name in shards):
-        raise FileNotFoundError("A model weight shard referenced by the index is missing")
-    return {
-        "model_id": source.get("id"),
-        "model_revision": source.get("revision"),
-        "architecture": config["architectures"][0],
-        "weight_files": [{"path": name, "bytes": (model_path / name).stat().st_size} for name in shards],
-        "metadata_sha256": {name: file_hash(model_path / name) for name in required},
-    }
-
-
-def _adapter_identity(adapter_path: Path) -> dict[str, str]:
-    """Hash the selected warm-start adapter files, not checkpoint history."""
-    if not adapter_path.is_dir():
-        raise FileNotFoundError(f"SFT adapter directory is missing: {adapter_path}")
-    required = [adapter_path / "adapter_config.json", adapter_path / "adapters.safetensors"]
-    for path in required:
-        if not path.is_file():
-            raise FileNotFoundError(f"SFT adapter file is missing: {path}")
-    return {path.name: file_hash(path) for path in required}
-
-
-def _validate_lora_compatibility(adapter_path: Path, config: dict[str, Any]) -> dict[str, Any]:
-    """Validate optional LoRA overrides against the frozen SFT adapter config."""
-    adapter_config = json.loads((adapter_path / "adapter_config.json").read_text())
-    lora = adapter_config.get("lora_parameters", {})
-    expected = {
-        "num_layers": adapter_config.get("num_layers"),
-        "lora_rank": lora.get("rank"),
-        "lora_scale": lora.get("scale"),
-        "lora_dropout": lora.get("dropout"),
-        "target_modules": lora.get("keys"),
-    }
-    for field, actual in expected.items():
-        if field in config and config[field] != actual:
-            raise ValueError(f"Configured {field}={config[field]!r} differs from SFT adapter {actual!r}")
-    return expected
 
 
 def _reward_tables(reward_data: Path) -> dict[str, dict[str, Any]]:
@@ -346,42 +81,6 @@ def _adapter_delta(before: list[Any], after: list[Any], np: Any) -> dict[str, fl
     }
 
 
-def _collector_seeds(manifest: dict[str, Any]) -> list[int]:
-    """Extract fresh-game seeds from verified preparation source provenance."""
-    for source in manifest.get("sources", []):
-        if source.get("role") == "train" and source.get("source_type") == "openenv_fresh_games":
-            provenance = source.get("collection_provenance", {})
-            seeds = provenance.get("seeds", []) if isinstance(provenance, dict) else []
-            return [value for value in seeds if type(value) is int]
-    return []
-
-
-def preflight(config: dict[str, Any]) -> dict[str, Any]:
-    """Validate model, SFT adapter, and frozen reward artifacts without MLX."""
-    model_path = resolve_path(config["model_path"])
-    sft_adapter_path = resolve_path(config["sft_adapter_path"])
-    reward_data = resolve_path(config["reward_data"])
-    artifact = _model_artifact(model_path)
-    adapter_hashes = _adapter_identity(sft_adapter_path)
-    lora = _validate_lora_compatibility(sft_adapter_path, config)
-    prompts, manifest = validate_reward_inputs(
-        reward_data, expected_source_type=config["expected_prompt_source"]
-    )
-    return {
-        "model": artifact,
-        "sft_adapter_sha256": adapter_hashes,
-        "sft_lora_structure": lora,
-        "reward_manifest_sha256": file_hash(reward_data / "manifest.json"),
-        "prompt_sha256": file_hash(reward_data / "prompts.jsonl"),
-        "reward_table_sha256": file_hash(reward_data / "reward_table.jsonl"),
-        "calibration_sha256": file_hash(reward_data / "calibration.jsonl"),
-        "prompt_rows": len(prompts),
-        "fresh_game_seed_count": len(_collector_seeds(manifest)),
-        "mlx_imported": False,
-        "base_weight_sha256": "computed only when a real run starts",
-    }
-
-
 def train(
     config: dict[str, Any],
     config_path: Path,
@@ -418,12 +117,10 @@ def train(
     reward_data = resolve_path(config["reward_data"])
     if output_path.exists():
         raise FileExistsError(f"Output adapter already exists: {output_path}")
-    artifact = _model_artifact(model_path)
-    adapter_hashes = _adapter_identity(sft_adapter_path)
-    lora_metadata = _validate_lora_compatibility(sft_adapter_path, config)
-    prompts, reward_manifest = validate_reward_inputs(
-        reward_data, expected_source_type=config["expected_prompt_source"]
-    )
+    inputs = validate_inputs(config)
+    artifact = inputs.model
+    prompts = inputs.prompts
+    reward_manifest = inputs.manifest
     if config.get("model_id") and artifact["model_id"] != config["model_id"]:
         raise ValueError("Local model identifier differs from the configured source model")
     if config.get("model_revision") and artifact["model_revision"] != config["model_revision"]:
@@ -444,7 +141,7 @@ def train(
         "git": git_state(),
         "model_path": str(model_path),
         "sft_adapter_path": str(sft_adapter_path),
-        "sft_adapter_sha256": adapter_hashes,
+        "sft_adapter_sha256": inputs.adapter_hashes,
         "reward_manifest_sha256": file_hash(reward_data / "manifest.json"),
         "reward_condition": config["reward_condition"],
         "seed": config["seed"],
@@ -464,7 +161,11 @@ def train(
         write_json(output_path / "run.json", initial_run)
         raise RuntimeError("Install the Apple Silicon MLX environment before training") from error
 
-    from experiments.grpo.mlx_policy import candidate_scores, load_policy_model, save_adapters
+    from experiments.grpo.mlx_policy import (
+        candidate_scores,
+        load_policy_model,
+        save_adapters,
+    )
 
     random.seed(config["seed"])
     rng = random.Random(config["seed"])
@@ -493,13 +194,13 @@ def train(
         "config_sha256": file_hash(config_path),
         "git": git_state(),
         "model": {**artifact, "path": str(model_path), "sft_adapter_path": str(sft_adapter_path),
-                  "sft_adapter_sha256": adapter_hashes, "lora_structure": lora_metadata},
+                  "sft_adapter_sha256": inputs.adapter_hashes, "lora_structure": inputs.lora},
         "reward_manifest_sha256": file_hash(reward_data / "manifest.json"),
         "reward_manifest": reward_manifest,
         "reward_condition": config["reward_condition"],
         "reward_field": reward_field,
         "seed": config["seed"],
-        "collector_seeds": _collector_seeds(reward_manifest),
+        "collector_seeds": collector_seeds(reward_manifest),
         "sampling": {
             "distribution": "categorical softmax of summed complete assistant JSON+EOS candidate log-likelihoods / action_temperature over all legal actions",
             "action_temperature": config["temperature"],

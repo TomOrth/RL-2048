@@ -10,11 +10,11 @@ from pathlib import Path
 
 import pytest
 
-from experiments.grpo.mlx_train import (
+from experiments.grpo.mlx_inputs import load_config
+from experiments.grpo.mlx_objective import (
     categorical_kl,
     center_rewards,
     clipped_surrogate,
-    load_config,
     log_softmax,
     mlx_categorical_grpo_loss,
     mlx_categorical_logprobs,

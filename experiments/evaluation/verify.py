@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from experiments.common import file_hash, git_state, write_json
-from experiments.evaluation.policies import MLXPolicy
+from experiments.evaluation.mlx_policy import MLXPolicy
 from experiments.sft.tokenization import encode_example
 from experiments.sft.train import decision_loss
 from app.prompts import messages

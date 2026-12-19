@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from experiments.sft import plots
+from experiments.sft import evaluation_plots, plots, training_plots
 
 
 def evaluation():
@@ -38,7 +38,7 @@ def test_plot_comparison_rejects_different_settings(field, value):
     candidate = deepcopy(base)
     candidate[field] = value
     with pytest.raises(ValueError, match=field):
-        plots.validate_evaluations(base, candidate)
+        evaluation_plots.validate_evaluations(base, candidate)
 
 
 @pytest.mark.parametrize("mutation", ["source", "decision", "seed", "duplicate", "capped"])
@@ -56,7 +56,7 @@ def test_plot_comparison_rejects_unpaired_or_incomplete_samples(mutation):
     else:
         candidate["games"][0]["status"] = "capped"
     with pytest.raises(ValueError):
-        plots.validate_evaluations(base, candidate)
+        evaluation_plots.validate_evaluations(base, candidate)
 
 
 def test_plot_comparison_allows_real_score_and_prediction_changes():
@@ -65,7 +65,7 @@ def test_plot_comparison_allows_real_score_and_prediction_changes():
     candidate["games"][0]["score"] = 3308
     candidate["board_agreement"]["decisions"][0]["prediction"] = "up"
     candidate["board_agreement"]["accuracy"] = 0.0
-    a, b = plots.validate_evaluations(base, candidate)
+    a, b = evaluation_plots.validate_evaluations(base, candidate)
     assert a[100000]["score"] == 360
     assert b[100000]["score"] == 3308
 
@@ -85,7 +85,7 @@ def test_live_plots_throttle_training_and_always_export_validation_and_final(mon
 def test_plot_iteration_positions_preserve_completed_minibatches():
     rows = [{"event": "valid", "iteration": 99}, {"event": "train", "iteration": 100},
             {"event": "valid", "iteration": 0}, {"event": "valid", "iteration": 49}]
-    train, valid = plots.split_metrics(rows)
+    train, valid = training_plots.split_metrics(rows)
     assert [r["iteration"] for r in valid] == [0, 49, 99]
     assert train[0]["iteration"] == 100
 
@@ -99,11 +99,11 @@ def test_raw_agreement_includes_invalid_outputs_in_the_denominator():
             {"target": "up", "prediction": "up", "raw_action": "left", "raw_valid": True},
         ],
     }
-    assert plots.agreement_counts(agreement) == (2, 3)
-    assert plots.agreement_counts(agreement, raw=True) == (1, 3)
+    assert evaluation_plots.agreement_counts(agreement) == (2, 3)
+    assert evaluation_plots.agreement_counts(agreement, raw=True) == (1, 3)
     agreement["rows"] = 4
     with pytest.raises(ValueError, match="row count"):
-        plots.agreement_counts(agreement)
+        evaluation_plots.agreement_counts(agreement)
 
 
 def test_portable_plot_export_preserves_batch_configuration(
@@ -126,4 +126,4 @@ def test_portable_plot_export_preserves_batch_configuration(
     assert captured["base"]["batch_size"] == captured["sft"]["batch_size"] == 8
     captured["sft"]["batch_size"] = 1
     with pytest.raises(ValueError, match="batch_size"):
-        plots.validate_evaluations(captured["base"], captured["sft"])
+        evaluation_plots.validate_evaluations(captured["base"], captured["sft"])
