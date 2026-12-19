@@ -27,7 +27,7 @@ We trained a rank-16 LoRA adapter on 10,000 decisions from 5,402 games in [Yeth'
 
 On 100 validation boards, the model's agreement with recorded moves rose from 32% to 52%. We merged the adapter into Qwen3-1.7B to create the starting point for GRPO.
 
-[Training plots](docs/figures/sft-pilot/README.md) · [Dataset license](experiments/sft/dataset-LICENSE.txt)
+[Generate training plots](experiments/README.md#training-plots-and-publication-exports) · [Dataset license](experiments/sft/dataset-LICENSE.txt)
 
 ### 2. Estimate the value of each move
 
@@ -60,6 +60,21 @@ The [published checkpoint and Python example](https://huggingface.co/tomorth212/
 For evaluation, the engine supplies the current board and legal directions. With thinking disabled, the model scores each complete legal JSON answer, such as `{"direction":"left"}`, including the end token. The evaluator picks the answer with the highest summed log probability. The web app below uses a separate chat interface and can produce different moves.
 
 We measured the [100-game results](https://huggingface.co/tomorth212/qwen3-1.7b-2048-grpo-live/blob/main/evaluation-development-100.json) before merging the live adapter. The merged model selected the same moves on all 64 boards in a separate verification check.
+
+## Find the code
+
+| Task | Start here |
+| --- | --- |
+| Check game rules and prompts | [Game engine](backend/app/engine.py) and [shared prompt builder](backend/app/prompts.py) |
+| Prepare examples and train SFT | [Data preparation](experiments/sft/prepare.py) and [training loop](experiments/sft/train.py) |
+| Train with fixed rewards | [Board collection](experiments/grpo/collect.py), [reward estimates](experiments/grpo/rewards.py), and [trainer](experiments/grpo/train.py) |
+| Train on live trajectories | [Runpod setup](docs/grpo-live-training.md), [rollouts](experiments/grpo/live_rollouts.py), and [policy updates](experiments/grpo/live_train.py) |
+| Compare policies on matched games | [Evaluation runner](experiments/evaluation/run.py) and [paired comparison](experiments/evaluation/compare.py) |
+| Follow a model request | [HTTP routes](backend/app/llm/router.py), [game manager](backend/app/llm/manager.py), and [model client](backend/app/llm/client.py) |
+
+### Local experiment files
+
+Keep weights in `artifacts/`, prepared datasets in `data/`, and outputs for each experiment in `runs/<run-name>/`. These directories are ignored. Save checkpoints, game reports, and plots together so you can archive a run without moving source files. The [experiment guide](experiments/README.md) explains how to generate them.
 
 ## Start the app
 
@@ -101,7 +116,7 @@ Each inference receives a fixed system prompt describing the rules, random tile 
 
 Credentials stay in backend memory. A blank key preserves the existing value; the explicit clear action removes it when settings are saved. A server restart discards games, history, model settings, and keys. Export a game's JSON history to keep it. The app runs on localhost and has no remote-user authentication.
 
-Application logs appear in the backend terminal at INFO level alongside Uvicorn's server logs. LLM diagnostics include the endpoint, model, token budget, HTTP status, completion finish reason, and safe failure message. They omit authentication headers and raw upstream bodies. A 502 from `/llm/check` means the inference or response validation failed; read `error.message` in the response and the `app.llm.router` log entries for its cause. Backend code edits require a restart; adding `--reload` to the startup command enables automatic restarts during development (each restart discards in-memory sessions).
+Application logs appear in the backend terminal at INFO level alongside Uvicorn's server logs. LLM diagnostics include the endpoint, model, token budget, HTTP status, completion finish reason, and safe failure message. They omit authentication headers and raw upstream bodies. A 502 from `/llm/check` means the inference or response validation failed; read `error.message` in the response and the `app.llm` log entries for its cause. Backend code edits require a restart; adding `--reload` to the startup command enables automatic restarts during development (each restart discards in-memory sessions).
 
 ## External controller
 

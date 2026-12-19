@@ -1,6 +1,6 @@
 # Qwen3-1.7B SFT on the M3 Max
 
-Status: implementation started October 9, 2026. The importer, shared prompt, isolated MLX environment, training wrapper, and offline evaluation tools are implemented. A bounded-data smoke test is complete; the full 10k pilot has not started. Hardware: M3 Max with 64 GB unified memory. See [first smoke-test results](sft-smoke-results.md).
+This document records the original experiment design for the M3 Max with 64 GB unified memory. See the [training guide](../experiments/README.md) for commands and the [project overview](../README.md) for results.
 
 ## Objective and first experiment
 
@@ -30,7 +30,7 @@ No symmetry augmentation in the first pilot. Later augmentation must transform b
 
 ## Training example and shared prompt
 
-Reuse the current `SYSTEM_PROMPT` and board renderer from `backend/app/llm/router.py`. During implementation, extract these into an importable prompt module without changing their text, so training, evaluation, and the app cannot drift. Model observations contain board and legal moves; exclude seed, future spawn, game ID, source label, and teacher metadata.
+Use the shared prompt builder in `backend/app/prompts.py` for training, evaluation, and the app. Model observations contain board and legal moves; exclude seed, future spawn, game ID, source label, and teacher metadata.
 
 One example is one decision, without game-history turns:
 

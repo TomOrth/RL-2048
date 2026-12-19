@@ -1,6 +1,8 @@
 # Experiments
 
-This directory contains the MLX SFT pipeline, a 2048 OpenEnv game environment, upstream TRL GRPO on Apple Silicon MPS, an optional CUDA/Unsloth path, an earlier MLX prototype, and shared-engine evaluation tools. See [the completed SFT smoke-test report](../docs/sft-smoke-results.md) and the [GRPO training guide](../docs/grpo-training.md) for fresh-game collection, the matched upstream TRL/MPS runs, and the CUDA alternative.
+This directory contains the MLX SFT pipeline, a 2048 OpenEnv game environment, upstream TRL GRPO on Apple Silicon MPS, an optional CUDA/Unsloth path, an earlier MLX prototype, and shared-engine evaluation tools. See the [GRPO training guide](../docs/grpo-training.md) for fresh-game collection, the matched upstream TRL/MPS runs, and the CUDA alternative.
+
+The [automated GRPO rounds guide](../docs/grpo-iterative-training.md) covers the new score + corner + emptiness runner: 64 fresh games and up to 64 distinct rewarded boards per round, incoming-adapter continuation, batched/cached returns, safe checkpoint recovery, CUDA/Unsloth and MPS profiles, and a four-update runtime smoke.
 
 GRPO collection now supports a seeded mixture of normal and exploratory games. The recommended Mac run collects up to four boards from each of sixteen games, then freezes a deduplicated 32-board subset balanced across games and board difficulty. See the training guide for exploration flags and selection diagnostics.
 
@@ -8,7 +10,7 @@ HF collection defaults to `--batch-size 8`: independent OpenEnv games share one 
 
 See [the Qwen3-1.7B Mac SFT plan](../docs/sft-plan.md) for the proposed data import, LoRA pilot, evaluation, and serving workflow using `yethdev/2048-gameplay-dataset`. The [bounded sample audit](../docs/dataset-audit.md) documents the required board-orientation correction.
 
-Run commands below from the repository root. The app environment stays separate from `experiments/sft/.venv`. Experiment modules explicitly import the existing backend engine through `experiments/common.py`; training and gameplay share `backend/app/prompts.py`.
+Run commands below from the repository root. The app environment stays separate from `experiments/sft/.venv`. Experiment modules explicitly import the existing backend engine through `experiments/__init__.py`; training and gameplay share `backend/app/prompts.py`.
 
 ## Environment and artifacts
 
@@ -67,14 +69,14 @@ uv run --project experiments/sft python -m experiments.sft.plots \
   --run-dir runs/sft-smoke-v2 \
   --base runs/baselines/qwen3-base-smoke-fp32.json \
   --candidate runs/baselines/qwen3-sft-smoke-fp32.json \
-  --output docs/figures/sft-smoke
+  --output runs/sft-smoke-v2/plots
 ```
 
 Omit `--base` and `--candidate` to export training-only figures. Exported PNGs are 1600 × 1000; SVGs remain editable. The exporter also writes `metrics.csv` and a portable `plot-input.json`, which can regenerate the figures using `--input` without model weights or ignored run files. Evaluation comparison rejects different board samples, settings, seed sets, duplicate seeds, and incomplete games.
 
-The [curated smoke-test figures](../docs/figures/sft-smoke/README.md) are included in the repository and its main README. Curves explicitly distinguish training examples from separate validation examples, using solid blue and dashed orange lines. For up to ten games, `gameplay-comparison.png`/`.svg` shows paired score bars. Larger evaluations use a fixed-size summary: one scatter point per matched seed, an equal-score diagonal, counts of improved/worse/tied games, and average/median score bars. Every individual game remains available in `gameplay-details/page-01.png`/`.svg`, with ten games per page and a common score scale. These figures stay 1600 × 1000 instead of becoming a tall image with tiny labels.
+The exporter saves the figures under the run directory. Curves explicitly distinguish training examples from separate validation examples, using solid blue and dashed orange lines. For up to ten games, `gameplay-comparison.png`/`.svg` shows paired score bars. Larger evaluations use a fixed-size summary: one scatter point per matched seed, an equal-score diagonal, counts of improved/worse/tied games, and average/median score bars. Every individual game remains available in `gameplay-details/page-01.png`/`.svg`, with ten games per page and a common score scale. These figures stay 1600 × 1000 instead of becoming a tall image with tiny labels.
 
-`expert-agreement.png`/`.svg` independently compares how often the base and fine-tuned models choose the expert action on the same validation boards. It shows exact counts, percentages, and the change in percentage points. When both reports include raw generation, a second panel shows raw-action agreement, including invalid outputs as incorrect, with separate validity counts. Overviews retain an expert-agreement panel alongside loss and game scores. Run labels come from metadata; the curated smoke-test input retains its explicit scope. Standard run plots remain ignored with their run directory. A loss curve measures JSON/EOS prediction, not game success; memory measures peak MLX allocation, and throughput counts target tokens rather than full input sequences.
+`expert-agreement.png`/`.svg` independently compares how often the base and fine-tuned models choose the expert action on the same validation boards. It shows exact counts, percentages, and the change in percentage points. When both reports include raw generation, a second panel shows raw-action agreement, including invalid outputs as incorrect, with separate validity counts. Overviews retain an expert-agreement panel alongside loss and game scores. Run labels come from metadata. Standard run plots remain ignored with their run directory. A loss curve measures JSON/EOS prediction, not game success; memory measures peak MLX allocation, and throughput counts target tokens rather than full input sequences.
 
 Training processes already running keep their imported renderer. After the run, apply the current styling without repeating training:
 
@@ -99,7 +101,7 @@ The full filtered source download is about 6.35 GB. The importer streams one gam
 
 ## Gameplay baselines and comparison
 
-Evaluation runs gameplay first, then optional board checks. `--raw-generation` adds a separate greedy response (up to 64 tokens) to each board's candidate scoring. New runs announce each phase and show a board progress bar with elapsed time and ETA. With redirected output or `--no-progress`, updates appear after the first batch, near each 25-board milestone, and at completion. The output JSON is saved after all requested checks finish. Run base and adapted MLX evaluations sequentially on one Mac to avoid competing for GPU resources.
+Evaluation runs gameplay first, then optional board checks. `--raw-generation` adds a separate greedy response (up to 64 tokens) to each board's candidate scoring. Interactive runs show a game progress bar with elapsed time, rate, and ETA, plus throttled live move/active-game details while games are running. Redirected output and `--no-progress` use sparse plain-text heartbeats and completion updates; per-game JSON stays on stdout. Board checks show their own progress afterward. The output JSON is saved after all requested checks finish. Run base and adapted MLX evaluations sequentially on one Mac to avoid competing for GPU resources.
 
 `--batch-size` defaults to **8**. MLX processes up to eight boards together for both user-prompt prefill and legal-candidate scoring, retaining summed FP32 JSON/EOS log probabilities and excluding padding. Raw completions use MLX-LM's batched greedy generation with the same non-thinking template and 64-token cap. During gameplay, the scheduler keeps up to eight games active, advances each game one move at a time with its own tile-spawn RNG, and replaces finished games with remaining seeds. Completed games print immediately; their final report stays in seed-file order. The last batch can be smaller than eight.
 
@@ -133,3 +135,5 @@ Experiment modules use Google-style docstrings and typed interfaces for shared g
 Version prompts, rewards, configurations, dataset manifests, and evaluation seed sets. For each run, record the Git commit, model and adapter revisions, dataset version, random seeds, decoding constraints, thinking settings, and token limits. Use the same evaluation setup for the base, SFT, and SFT+GRPO models.
 
 Generated `data/`, `datasets/`, `artifacts/`, `checkpoints/`, `runs/`, and model weight files are ignored by Git. Keep large artifacts in local or external storage and commit their manifests or locations alongside experiment configuration.
+
+The [live trajectory training guide](../docs/grpo-live-training.md) describes the new primary GRPO experiment: play eight complete games with the current adapter, update from their actual score/corner/emptiness rewards, and generate the next group with the updated policy. It keeps compact JSON actions and supports resumable collection, update commits, learner-state replay and an explicit teacher curriculum input. CUDA/Unsloth execution requires the target-machine smoke; local checks alone do not establish GPU compatibility or gameplay improvement.
