@@ -43,6 +43,11 @@ def load_config(path: Path) -> dict[str, Any]:
         raise ValueError(f"Missing GRPO config keys: {', '.join(sorted(missing))}")
     if config["backend"] not in ("unsloth", "trl"):
         raise ValueError("backend must be 'unsloth' or 'trl'")
+    config.setdefault("score_weight", 1.0)
+    config.setdefault("corner_weight", 0.10)
+    config.setdefault("emptiness_weight", 0.0)
+    config.setdefault("snake_weight", 0.0)
+    config.setdefault("incoming_adapter_path", None)
     config.setdefault("device", "cuda")
     if config["device"] not in ("cuda", "mps"):
         raise ValueError("device must be 'cuda' or 'mps'")
@@ -51,8 +56,12 @@ def load_config(path: Path) -> dict[str, Any]:
             "Unsloth's Apple Silicon backend does not implement GRPOTrainer; "
             "use backend='trl', device='mps' for upstream TRL on Mac"
         )
-    if config["reward_condition"] not in ("score+corner", "score-only"):
-        raise ValueError("reward_condition must be 'score+corner' or 'score-only'")
+    if config["reward_condition"] not in (
+        "score+corner", "score-only", "score+corner+emptiness",
+    ):
+        raise ValueError(
+            "reward_condition must be 'score+corner', 'score-only', or 'score+corner+emptiness'"
+        )
     if config.get("expected_prompt_source") not in (None, "openenv_fresh_games", "sft_expert_decisions"):
         raise ValueError("expected_prompt_source must identify fresh OpenEnv or SFT records")
     if type(config["num_generations"]) is not int or config["num_generations"] < 2 or config["num_generations"] % 2:
@@ -69,7 +78,11 @@ def load_config(path: Path) -> dict[str, Any]:
         raise ValueError("Training batch size times gradient accumulation must be divisible by num_generations")
     if config["reward_scale_mode"] not in ("group", "batch", "none"):
         raise ValueError("reward_scale_mode must be group, batch, or none")
-    for key in ("learning_rate", "temperature", "invalid_penalty", "beta", "lora_dropout", "top_p"):
+    for key in (
+        "learning_rate", "temperature", "invalid_penalty", "beta", "lora_dropout",
+        "top_p", "score_weight",
+        "corner_weight", "emptiness_weight", "snake_weight",
+    ):
         value = config[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise ValueError(f"{key} must be a finite number")
@@ -79,6 +92,15 @@ def load_config(path: Path) -> dict[str, Any]:
         raise ValueError("invalid_penalty must be negative")
     if config["beta"] < 0 or not 0 <= config["lora_dropout"] < 1:
         raise ValueError("beta must be nonnegative and lora_dropout must be in [0, 1)")
+    for key in ("score_weight", "corner_weight", "emptiness_weight", "snake_weight"):
+        if config[key] < 0:
+            raise ValueError(f"{key} must be nonnegative")
+    if config["reward_condition"] == "score+corner+emptiness" and (
+        config["corner_weight"] <= 0 or config["emptiness_weight"] <= 0 or config["snake_weight"] != 0
+    ):
+        raise ValueError(
+            "score+corner+emptiness requires positive corner/emptiness weights and snake_weight=0"
+        )
     if type(config["seed"]) is not int or config["seed"] < 0:
         raise ValueError("seed must be a nonnegative integer")
     if not isinstance(config["target_modules"], list) or not config["target_modules"]:
@@ -86,7 +108,89 @@ def load_config(path: Path) -> dict[str, Any]:
     for key in ("model_path", "reward_data", "adapter_path", "run_name"):
         if not isinstance(config[key], str) or not config[key]:
             raise ValueError(f"{key} must be a nonempty string")
+    incoming_adapter = config["incoming_adapter_path"]
+    if incoming_adapter is not None and (not isinstance(incoming_adapter, str) or not incoming_adapter):
+        raise ValueError("incoming_adapter_path must be a nonempty path string or null")
     return config
+
+
+def validate_adapter_artifact(
+    adapter_path: Path,
+    *,
+    model_path: Path,
+    lora_rank: int,
+    lora_alpha: int,
+    target_modules: list[str],
+) -> dict[str, Any]:
+    """Validate a saved PEFT LoRA adapter against the configured base and shape.
+
+    This lightweight check does not load the base model. The PEFT/Unsloth loader
+    still validates actual tensor names and dimensions when constructing it.
+    """
+    config_path = adapter_path / "adapter_config.json"
+    if not config_path.is_file():
+        raise FileNotFoundError(f"Incoming adapter config is missing: {config_path}")
+    weight_files = [adapter_path / name for name in (
+        "adapter_model.safetensors", "adapter_model.bin",
+    ) if (adapter_path / name).is_file()]
+    if len(weight_files) != 1:
+        raise ValueError("Incoming adapter must contain exactly one supported PEFT weight file")
+    saved = json.loads(config_path.read_text())
+    if str(saved.get("peft_type", "")).upper() != "LORA":
+        raise ValueError("Incoming adapter must be a LoRA adapter")
+    if saved.get("task_type") not in (None, "CAUSAL_LM"):
+        raise ValueError("Incoming adapter task_type must be CAUSAL_LM")
+    if int(saved.get("r", -1)) != lora_rank or int(saved.get("lora_alpha", -1)) != lora_alpha:
+        raise ValueError("Incoming adapter LoRA rank/alpha differ from the training config")
+    saved_targets = saved.get("target_modules")
+    if isinstance(saved_targets, str):
+        saved_targets = [saved_targets]
+    if not isinstance(saved_targets, list) or set(saved_targets) != set(target_modules):
+        raise ValueError("Incoming adapter target_modules differ from the training config")
+    base_value = saved.get("base_model_name_or_path")
+    if not isinstance(base_value, str) or not base_value:
+        raise ValueError("Incoming adapter does not identify its base model")
+    base_path = Path(base_value)
+    compatible_base_paths = {model_path.resolve()}
+    if not base_path.is_absolute():
+        compatible_base_paths.add((ROOT / base_path).resolve())
+    base_locator_matches = base_path.resolve() in compatible_base_paths
+    source_model: dict[str, Any] | None = None
+    source_run_path = adapter_path.parent / "run.json"
+    if source_run_path.is_file():
+        source_run = json.loads(source_run_path.read_text())
+        candidate = source_run.get("model")
+        if isinstance(candidate, dict):
+            source_model = {
+                "architecture": candidate.get("architecture"),
+                "model_type": candidate.get("model_type"),
+                "revision": candidate.get("revision"),
+                "weight_sha256": candidate.get("weight_sha256"),
+            }
+    # A changed absolute path is normal when an adapter is copied to a remote
+    # worker. Require its run provenance so training can compare base weights
+    # after hashing the configured model artifact.
+    if not base_locator_matches and not (
+        isinstance(source_model, dict)
+        and isinstance(source_model.get("weight_sha256"), dict)
+        and source_model["weight_sha256"]
+    ):
+        raise ValueError("Incoming adapter base path differs and has no source model weight identity")
+    return {
+        "path": str(adapter_path.resolve()),
+        "adapter_config_sha256": file_hash(config_path),
+        "weight_files": {path.name: file_hash(path) for path in weight_files},
+        "files": {
+            path.relative_to(adapter_path).as_posix(): file_hash(path)
+            for path in sorted(adapter_path.rglob("*")) if path.is_file()
+        },
+        "base_model_name_or_path": base_value,
+        "base_locator_matches": base_locator_matches,
+        "source_model": source_model,
+        "lora_rank": lora_rank,
+        "lora_alpha": lora_alpha,
+        "target_modules": sorted(target_modules),
+    }
 
 
 def resolve_path(value: str) -> Path:
@@ -222,6 +326,10 @@ def validate_reward_inputs(
     corner_weight = float(reward_config.get("corner_weight", 0.0))
     snake_weight = float(reward_config.get("snake_weight", 0.0))
     emptiness_weight = float(reward_config.get("emptiness_weight", 0.0))
+    score_weight = float(reward_config.get("score_weight", 1.0))
+    if any(not math.isfinite(value) or value < 0 for value in
+           (corner_weight, snake_weight, emptiness_weight, score_weight)):
+        raise ValueError("Reward manifest weights must be finite and nonnegative")
 
     tables: dict[str, dict[str, Any]] = {}
     for line in table_path.read_text().splitlines():
@@ -259,9 +367,17 @@ def validate_reward_inputs(
             if any(not isinstance(value, (int, float)) or not math.isfinite(value) for value in q_samples):
                 raise ValueError("Reward table contains a non-finite rollout sample")
             rollout_counts.add(len(q_samples))
-            if not math.isclose(score_reward, q_mean / float(scale), rel_tol=1e-9, abs_tol=1e-9):
-                raise ValueError("Score-only reward differs from q_mean / frozen scale")
-            expected_reward = score_reward + corner_weight * corner + snake_weight * snake + emptiness_weight * emptiness
+            unweighted_score = float(action.get("unweighted_score_reward", q_mean / float(scale)))
+            weighted_score = float(action.get("score_reward", score_reward))
+            if not math.isclose(unweighted_score, q_mean / float(scale), rel_tol=1e-9, abs_tol=1e-9):
+                raise ValueError("Unweighted score reward differs from q_mean / frozen scale")
+            if not math.isclose(weighted_score, score_weight * unweighted_score,
+                                rel_tol=1e-8, abs_tol=1e-8):
+                raise ValueError("Weighted score reward differs from score_weight * q_mean / frozen scale")
+            if not math.isclose(score_reward, weighted_score, rel_tol=1e-8, abs_tol=1e-8):
+                raise ValueError("Score-only reward differs from the weighted score component")
+            expected_reward = (weighted_score + corner_weight * corner
+                               + snake_weight * snake + emptiness_weight * emptiness)
             if not math.isclose(candidate_reward, expected_reward, rel_tol=1e-8, abs_tol=1e-8):
                 raise ValueError("Candidate reward does not match manifest weights and table features")
         if len(rollout_counts) != 1:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import io
 import sys
 from random import Random
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 from app.engine import new_board
 from experiments.evaluation.policies import GreedyPolicy
 from experiments.evaluation.run import (
+    _GameProgress,
     evaluate_boards,
     evaluate_game,
     evaluate_games,
@@ -107,6 +109,131 @@ def test_evaluate_games_serial_fallback_matches_single_game_reference():
         (result["seed"], result["score"], result["max_tile"], result["moves"], result["status"], result["error"])
         for result in expected
     ]
+
+
+def test_game_progress_observes_moves_before_completion():
+    class SlowLegacyPolicy:
+        def choose(self, board: Board, legal: list[Direction]) -> Direction:
+            return legal[0]
+
+    events: list[tuple[int, int]] = []
+    events_seen_at_completion: list[int] = []
+    evaluate_games(SlowLegacyPolicy(), [3], max_moves=1, batch_size=1,
+                   on_progress=lambda active, moves: events.append((active, moves)),
+                   on_result=lambda _: events_seen_at_completion.append(len(events)))
+    assert events == [(1, 1)]
+    assert events_seen_at_completion == [1]
+
+
+def test_game_progress_terminal_plain_disabled_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    class FakeBar:
+        def __init__(self, **kwargs: Any) -> None:
+            self.updates = 0
+            self.closed = False
+            self.postfix: list[str] = []
+
+        def update(self, amount: int) -> None:
+            self.updates += amount
+
+        def set_postfix_str(self, value: str) -> None:
+            self.postfix.append(value)
+
+        def close(self) -> None:
+            self.closed = True
+
+        def set_description_str(self, value: str) -> None:
+            pass
+
+        def write(self, value: str, *, file: Any, end: str) -> None:
+            print(value, file=file, end=end)
+
+    class TTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    import types
+    tracked: list[FakeBar] = []
+
+    def make_bar(**kwargs: Any) -> FakeBar:
+        bar = FakeBar(**kwargs)
+        tracked.append(bar)
+        return bar
+
+    monkeypatch.setitem(sys.modules, "tqdm", types.SimpleNamespace(tqdm=make_bar))
+    monkeypatch.setattr(sys, "stderr", TTY())
+    display = _GameProgress(2, True)
+    display.start()
+    bar = tracked[0]
+    display.last_report = 0
+    display.move(2, 7)
+    display.result()
+    display.close(stopped=True)
+    assert bar.updates == 1 and bar.closed and "active_moves=7" in bar.postfix[0]
+
+    monkeypatch.setattr(sys, "stderr", io.StringIO())
+    caplog.set_level("INFO", logger="experiments.evaluation.run")
+    plain = _GameProgress(30, True)
+    plain.start()
+    plain.last_report = 0
+    plain.move(3, 19)
+    plain.result()
+    plain.close()
+    assert "Games 1/30" in caplog.text and "ETA" in caplog.text and "active moves 19" in caplog.text
+
+    caplog.clear()
+    disabled = _GameProgress(2, False)
+    disabled.start()
+    assert disabled.bar is None
+    assert "Games 0/2" in caplog.text
+
+
+def test_cli_closes_game_bar_when_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    class InterruptPolicy:
+        def choose(self, board: Board, legal: list[Direction]) -> Direction:
+            raise KeyboardInterrupt
+
+    class FakeBar:
+        closed = False
+
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            self.closed = True
+
+        def set_description_str(self, value: str) -> None:
+            pass
+
+    class TTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    bars: list[FakeBar] = []
+
+    def make_bar(**kwargs: Any) -> FakeBar:
+        bar = FakeBar(**kwargs)
+        bars.append(bar)
+        return bar
+
+    seed_path = tmp_path / "seeds.json"
+    seed_path.write_text(json.dumps({"seeds": [1]}))
+    monkeypatch.setattr(sys, "argv", ["evaluation.run", "--policy", "greedy", "--seeds",
+                                       str(seed_path), "--output", str(tmp_path / "out.json")])
+    monkeypatch.setattr(sys, "stderr", TTY())
+    monkeypatch.setitem(sys.modules, "tqdm", types.SimpleNamespace(tqdm=make_bar))
+    import experiments.evaluation.run as evaluation_run
+    monkeypatch.setattr(evaluation_run, "make_policy", lambda *args: InterruptPolicy())
+
+    with pytest.raises(KeyboardInterrupt):
+        evaluation_main()
+
+    assert len(bars) == 1 and bars[0].closed
 
 
 def test_evaluate_games_rejects_batch_output_count_mismatch():

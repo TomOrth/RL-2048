@@ -7,6 +7,11 @@ import hashlib
 import importlib
 import json
 import logging
+import math
+import os
+import shutil
+import statistics
+import tempfile
 import time
 from collections.abc import Iterable
 from dataclasses import asdict
@@ -148,6 +153,11 @@ def prepare_reward_data(
     train_limit: int | None = None,
     min_reliable_gaps: int = 3,
     z_threshold: float = 2.0,
+    fixed_scale: float | None = None,
+    scale_source: Path | None = None,
+    exclude_board_hashes: set[str] | None = None,
+    cache_dir: Path | None = None,
+    batch_size: int | None = None,
     continuation_factory: str | None = None,
     continuation_config_sha256: str | None = None,
     progress: bool = True,
@@ -173,6 +183,11 @@ def prepare_reward_data(
         train_limit: Optional deterministic maximum number of GRPO training prompts.
         min_reliable_gaps: Minimum reliable paired Q differences needed for C.
         z_threshold: Paired-uncertainty multiplier for reliable gaps.
+        fixed_scale: Inherited score scale; skips calibration rollouts.
+        scale_source: Prior reward manifest documenting an inherited scale.
+        exclude_board_hashes: Exact board digests excluded from this round.
+        cache_dir: Durable per-sample rollout cache directory.
+        batch_size: Optional maximum number of live continuation games scored together.
         continuation_factory: Optional import path used to construct the policy.
         continuation_config_sha256: Hash of canonical continuation factory kwargs.
         progress: Show tqdm in interactive terminals; plain-text updates remain enabled.
@@ -187,6 +202,28 @@ def prepare_reward_data(
         raise ValueError(f"Output already exists: {output}; choose a new directory")
     if not train_records or calibration_size < 1:
         raise ValueError("Training records and a positive calibration_size are required")
+    if batch_size is not None and batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    if (fixed_scale is None) != (scale_source is None):
+        raise ValueError("--fixed-scale and --scale-source must be supplied together")
+    if fixed_scale is not None and (not isinstance(fixed_scale, (int, float))
+                                    or isinstance(fixed_scale, bool)
+                                    or not 0 < fixed_scale < float("inf")):
+        raise ValueError("fixed_scale must be finite and positive")
+    excluded = set(exclude_board_hashes or ())
+    if any(not isinstance(value, str) or len(value) != 64
+           or any(c not in "0123456789abcdef" for c in value) for value in excluded):
+        raise ValueError("exclude_board_hashes must contain lowercase SHA-256 board hashes")
+    scale_source_manifest = None
+    scale_source_hash = None
+    if scale_source is not None:
+        scale_source_manifest = json.loads(scale_source.read_text())
+        scale_source_hash = file_hash(scale_source)
+        prior_scale = scale_source_manifest.get("score_scale", {}).get("scale")
+        assert fixed_scale is not None
+        if (isinstance(prior_scale, bool) or not isinstance(prior_scale, (int, float))
+                or float(prior_scale) != fixed_scale):
+            raise ValueError("scale_source manifest does not declare the requested fixed_scale")
     if train_limit is not None and train_limit < 1:
         raise ValueError("train_limit must be positive when supplied")
     if train_manifest is None and train_source is not None:
@@ -201,16 +238,25 @@ def prepare_reward_data(
         verify_manifest_role(development_source, development_manifest, "valid")
     for index, record in enumerate(train_records):
         _validate_record(record, f"train record {index}")
+    if batch_size is not None:
+        evaluator.batch_size = batch_size
+    if cache_dir is not None:
+        evaluator.configure_cache(cache_dir)
 
-    calibration_pool = list(train_records) + list(development_records or [])
+    eligible_train = [record for record in train_records
+                      if board_hash(record["board"]) not in excluded]
+    if not eligible_train:
+        raise ValueError("All training boards were excluded by cross-round deduplication")
+    calibration_pool = eligible_train + list(development_records or [])
     for index, record in enumerate(calibration_pool):
         _validate_record(record, f"calibration record {index}")
-    calibration_selection = select_records(calibration_pool, calibration_size, calibration_seed)
+    calibration_selection = (select_records(calibration_pool, calibration_size, calibration_seed)
+                             if fixed_scale is None else {"records": [], "diagnostics": {}})
     selected = [(board_hash(row["board"]), row) for row in calibration_selection["records"]]
-    if not selected:
+    if fixed_scale is None and not selected:
         raise ValueError("No distinct boards with at least two legal moves available for calibration")
 
-    train_selection = _select_training_records(train_records, train_limit, calibration_seed)
+    train_selection = _select_training_records(eligible_train, train_limit, calibration_seed)
     selected_train = train_selection["records"]
     if not selected_train:
         raise ValueError("No distinct training boards with at least two legal moves available")
@@ -218,26 +264,36 @@ def prepare_reward_data(
     started = time.perf_counter()
     calibration_results: list[dict[Direction, RewardResult]] = []
     calibration_rows = []
-    for calibration_index, (digest, record) in enumerate(selected, 1):
-        with RewardProgress(evaluator, "Calibration", calibration_index, len(selected),
-                            len(legal_moves(record["board"])), progress=progress):
-            actions = evaluator.evaluate_board(record["board"], scale=1.0)
-        calibration_results.append(actions)
-        calibration_rows.append({
-            "board_hash": digest,
-            "board": record["board"],
-            "game_id": record["game_id"],
-            "move_number": record["move_number"],
-            "legal_moves": list(actions),
-            "q": {direction: _q_diagnostics(result) for direction, result in actions.items()},
-        })
-    calibration = estimate_score_scale(
-        calibration_results, min_reliable_gaps=min_reliable_gaps, z_threshold=z_threshold
-    )
-    raw_scale = calibration["scale"]
-    if isinstance(raw_scale, bool) or not isinstance(raw_scale, (int, float)):
-        raise RuntimeError("Calibration returned an invalid score scale")
-    scale = float(raw_scale)
+    if fixed_scale is None:
+        for calibration_index, (digest, record) in enumerate(selected, 1):
+            with RewardProgress(evaluator, "Calibration", calibration_index, len(selected),
+                                len(legal_moves(record["board"])), progress=progress):
+                actions = evaluator.evaluate_board(record["board"], scale=1.0)
+            calibration_results.append(actions)
+            calibration_rows.append({
+                "board_hash": digest,
+                "board": record["board"],
+                "game_id": record["game_id"],
+                "move_number": record["move_number"],
+                "legal_moves": list(actions),
+                "q": {direction: _q_diagnostics(result) for direction, result in actions.items()},
+            })
+        calibration: dict[str, Any] = estimate_score_scale(
+            calibration_results, min_reliable_gaps=min_reliable_gaps, z_threshold=z_threshold
+        )
+        raw_scale = calibration["scale"]
+        if isinstance(raw_scale, bool) or not isinstance(raw_scale, (int, float)):
+            raise RuntimeError("Calibration returned an invalid score scale")
+        scale = float(raw_scale)
+        calibration["mode"] = "calibrated"
+        calibration_inherited = False
+    else:
+        assert fixed_scale is not None and scale_source is not None
+        scale = float(fixed_scale)
+        calibration = {"scale": scale, "mode": "inherited", "source_path": str(scale_source.resolve()),
+                       "source_sha256": scale_source_hash, "reliable_gap_count": 0,
+                       "compared_pair_count": 0, "reliable_gaps": [], "z_threshold": None}
+        calibration_inherited = True
 
     prompt_rows = []
     reward_rows: dict[str, dict[str, Any]] = {}
@@ -256,10 +312,11 @@ def prepare_reward_data(
                 "actions": {
                     direction: {
                         **_q_diagnostics(result),
-                        "score_reward": result.q_mean / scale,
+                        "unweighted_score_reward": result.q_mean / scale,
+                        "score_reward": evaluator.config.score_weight * result.q_mean / scale,
                         "reward": result.reward,
                         "candidate_reward": result.reward,
-                        "score_only_reward": result.q_mean / scale,
+                        "score_only_reward": evaluator.config.score_weight * result.q_mean / scale,
                     }
                     for direction, result in actions.items()
                 },
@@ -294,6 +351,7 @@ def prepare_reward_data(
         })
     source_hashes = {
         "rewards.py": file_hash(Path(__file__).with_name("rewards.py")),
+        "rollout_cache.py": file_hash(Path(__file__).with_name("rollout_cache.py")),
         "prepare.py": file_hash(Path(__file__)),
         "sampling.py": file_hash(Path(__file__).with_name("sampling.py")),
         "engine.py": file_hash(Path(engine.__file__)),
@@ -302,6 +360,9 @@ def prepare_reward_data(
         "train_records_content_sha256": _records_hash(train_records),
         "selected_train_records_content_sha256": _records_hash(selected_train),
         "development_records_content_sha256": _records_hash(development_records or []),
+        "excluded_board_hashes_sha256": hashlib.sha256(
+            "\n".join(sorted(excluded)).encode()
+        ).hexdigest(),
     }
     metadata_method = getattr(evaluator.continuation, "metadata", None)
     continuation_metadata = metadata_method() if callable(metadata_method) else {}
@@ -312,10 +373,11 @@ def prepare_reward_data(
 
     if output.exists():
         raise ValueError(f"Output already exists: {output}; choose a new directory")
-    output.mkdir(parents=True)
-    _write_jsonl(output / "prompts.jsonl", prompt_rows)
-    _write_jsonl(output / "reward_table.jsonl", list(reward_rows.values()))
-    _write_jsonl(output / "calibration.jsonl", calibration_rows)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staged = Path(tempfile.mkdtemp(prefix=f".{output.name}.incomplete-", dir=output.parent))
+    _write_jsonl(staged / "prompts.jsonl", prompt_rows)
+    _write_jsonl(staged / "reward_table.jsonl", list(reward_rows.values()))
+    _write_jsonl(staged / "calibration.jsonl", calibration_rows)
     result: dict[str, Any] = {
         "schema_version": 1,
         "elapsed_seconds": time.perf_counter() - started,
@@ -331,6 +393,9 @@ def prepare_reward_data(
         "config": asdict(evaluator.config),
         "score_scale": calibration,
         "calibration": {
+            "inherited": calibration_inherited,
+            "source_path": str(scale_source.resolve()) if scale_source is not None else None,
+            "source_sha256": scale_source_hash,
             "selection_seed": calibration_seed,
             "requested_max_boards": calibration_size,
             "candidate_train_rows": len(train_records),
@@ -346,6 +411,8 @@ def prepare_reward_data(
         },
         "training_selection": {
             "source_rows": len(train_records),
+            "excluded_board_hashes": sorted(excluded),
+            "excluded_source_rows": len(train_records) - len(eligible_train),
             "selected_rows": len(selected_train),
             "limit": train_limit,
             "selection_seed": calibration_seed,
@@ -356,15 +423,32 @@ def prepare_reward_data(
         },
         "sources": provenance_sources,
         "source_hashes": source_hashes,
+        "reward_diagnostics": reward_diagnostics(
+            list(reward_rows.values()), scale, evaluator.config
+        ),
+        "rollout_cache": {
+            "enabled": evaluator.rollout_cache is not None,
+            "identity_hash": evaluator.rollout_cache.identity_hash if evaluator.rollout_cache else None,
+            "cached_sample_count": evaluator.cached_rollout_count,
+            "batch_size": evaluator.batch_size,
+        },
         "outputs": {
-            name: {"rows": count, "sha256": file_hash(output / name)}
+            name: {"rows": count, "sha256": file_hash(staged / name)}
             for name, count in (("prompts.jsonl", len(prompt_rows)),
                                 ("reward_table.jsonl", len(reward_rows)),
                                 ("calibration.jsonl", len(calibration_rows)))
         },
         "git": git_state(),
     }
-    write_json(output / "manifest.json", result)
+    write_json(staged / "manifest.json", result)
+    if output.exists():
+        shutil.rmtree(staged)
+        raise ValueError(f"Output already exists: {output}; choose a new directory")
+    try:
+        os.replace(staged, output)
+    except BaseException:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
     return result
 
 
@@ -435,6 +519,87 @@ def _q_diagnostics(result: RewardResult) -> dict[str, Any]:
     }
 
 
+def reward_diagnostics(rows: list[dict[str, Any]], scale: float,
+                       config: RewardConfig) -> dict[str, Any]:
+    """Summarize paired uncertainty and component effects from saved samples."""
+    pair_count = reliable_pairs = 0
+    top_gap_reliable = split_half_agree = split_half_count = 0
+    components: dict[str, list[float]] = {"score": [], "corner": [], "emptiness": []}
+    effects = {name: {"pair_count": 0, "pair_order_flips": 0,
+                      "best_action_changes": 0} for name in ("corner", "emptiness")}
+    for row in rows:
+        actions = row["actions"]
+        directions = list(actions)
+        if not directions:
+            continue
+        base = {direction: float(actions[direction]["score_reward"]) for direction in directions}
+        corner = {direction: float(actions[direction]["corner"]) * config.corner_weight
+                  for direction in directions}
+        emptiness = {direction: float(actions[direction]["emptiness"]) * config.emptiness_weight
+                     for direction in directions}
+        for name, contribution in (("score", {d: float(actions[d]["score_reward"]) for d in directions}),
+                                   ("corner", corner), ("emptiness", emptiness)):
+            components[name].append(max(contribution.values()) - min(contribution.values()))
+        qmeans = {direction: float(actions[direction]["q_mean"]) for direction in directions}
+        q_samples = {direction: actions[direction]["q_samples"] for direction in directions}
+        if len(directions) > 1:
+            ordered = sorted(directions, key=lambda direction: qmeans[direction], reverse=True)
+            gap_actions = actions[ordered[0]]
+            runner_actions = actions[ordered[1]]
+            paired = [a - b for a, b in zip(gap_actions["q_samples"],
+                                             runner_actions["q_samples"], strict=True)]
+            paired_gap = sum(paired) / len(paired)
+            paired_se = (statistics.stdev(paired) / math.sqrt(len(paired))
+                         if len(paired) > 1 else float("inf"))
+            if abs(paired_gap) >= 2 * paired_se:
+                top_gap_reliable += 1
+            n = len(paired) // 2
+            if n:
+                first = {d: sum(q_samples[d][:n]) / n for d in directions}
+                second = {d: sum(q_samples[d][n:]) / (len(q_samples[d]) - n)
+                          for d in directions if len(q_samples[d]) > n}
+                if len(second) == len(directions):
+                    split_half_count += 1
+                    if max(directions, key=lambda d: first[d]) == max(directions, key=lambda d: second[d]):
+                        split_half_agree += 1
+        for i, first in enumerate(directions):
+            for second in directions[i + 1:]:
+                samples_a = q_samples[first]
+                samples_b = q_samples[second]
+                paired = [a - b for a, b in zip(samples_a, samples_b, strict=True)]
+                gap = abs(sum(paired) / len(paired))
+                se = statistics.stdev(paired) / math.sqrt(len(paired)) if len(paired) > 1 else float("inf")
+                pair_count += 1
+                reliable_pairs += int(gap > 0 and gap >= 2 * se)
+                for name, contribution in (("corner", corner), ("emptiness", emptiness)):
+                    effects[name]["pair_count"] += 1
+                    before = base[first] - base[second]
+                    after = before + contribution[first] - contribution[second]
+                    if before * after < 0:
+                        effects[name]["pair_order_flips"] += 1
+        for name, contribution in (("corner", corner), ("emptiness", emptiness)):
+            if max(directions, key=lambda d: base[d]) != max(
+                    directions, key=lambda d: base[d] + contribution[d]):
+                effects[name]["best_action_changes"] += 1
+    return {
+        "board_count": len(rows),
+        "action_pair_count": pair_count,
+        "paired_q_gaps_reliable_at_2se": reliable_pairs,
+        "top_gap_reliable_boards": top_gap_reliable,
+        "split_half_top_action_agreement": split_half_agree,
+        "split_half_boards": split_half_count,
+        "component_spans": {
+            name: {"mean": sum(values) / len(values) if values else 0.0,
+                   "max": max(values, default=0.0), "nonzero_boards": sum(v > 0 for v in values)}
+            for name, values in components.items()
+        },
+        "component_ranking_effects": effects,
+        "scale": scale,
+        "weights": {"score": config.score_weight, "corner": config.corner_weight,
+                    "emptiness": config.emptiness_weight, "snake": config.snake_weight},
+    }
+
+
 def _write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> None:
     """Write deterministic compact JSONL rows."""
     with path.open("w") as stream:
@@ -474,6 +639,17 @@ def main() -> None:
     parser.add_argument("--calibration-seed", type=int, default=2048)
     parser.add_argument("--min-reliable-gaps", type=int, default=3)
     parser.add_argument("--z-threshold", type=float, default=2.0)
+    parser.add_argument("--fixed-scale", type=float,
+                        help="Reuse a prior scale and skip calibration rollouts")
+    parser.add_argument("--scale-source", type=Path,
+                        help="Prior reward manifest that records --fixed-scale provenance")
+    parser.add_argument("--exclude-board-hashes", type=Path,
+                        help="JSON list of exact board hashes excluded from this round")
+    parser.add_argument("--cache-dir", type=Path,
+                        help="Durable per-sample rollout cache directory")
+    parser.add_argument("--batch-size", type=int, default=1,
+                        help="Maximum independent continuation games scored together")
+    parser.add_argument("--score-weight", type=float, default=1.0)
     parser.add_argument("--corner-weight", type=float, default=0.10)
     parser.add_argument("--snake-weight", type=float, default=0.0)
     parser.add_argument("--emptiness-weight", type=float, default=0.0)
@@ -494,28 +670,47 @@ def main() -> None:
 
     config = RewardConfig(
         rollouts=args.rollouts, seed=args.seed, max_moves=args.max_moves,
+        score_weight=args.score_weight,
         corner_weight=args.corner_weight,
         snake_weight=args.snake_weight, emptiness_weight=args.emptiness_weight,
     )
     logger.info("Loading frozen continuation policy: %s", args.continuation_factory)
     continuation = _load_factory(args.continuation_factory, args.continuation_kwargs)
     logger.info("Continuation policy loaded; preparing frozen rewards")
-    evaluator = RewardEvaluator(continuation, config, continuation_id=args.continuation_id)
-    result = prepare_reward_data(
-        train_records, evaluator, args.output, development_records=development_records,
-        train_source=args.train_records, train_manifest=args.train_manifest,
-        development_source=args.development_records,
-        development_manifest=args.development_manifest,
-        calibration_size=args.calibration_size, calibration_seed=args.calibration_seed,
-        train_limit=args.train_limit,
-        min_reliable_gaps=args.min_reliable_gaps, z_threshold=args.z_threshold,
-        progress=not args.no_progress,
-        continuation_factory=args.continuation_factory,
-        continuation_config_sha256=hashlib.sha256(
-            json.dumps(json.loads(args.continuation_kwargs), sort_keys=True,
-                       separators=(",", ":")).encode()
-        ).hexdigest(),
-    )
+    evaluator = RewardEvaluator(continuation, config, continuation_id=args.continuation_id,
+                                cache_dir=args.cache_dir, batch_size=args.batch_size)
+    excluded = None
+    if args.exclude_board_hashes is not None:
+        excluded_data = json.loads(args.exclude_board_hashes.read_text())
+        if not isinstance(excluded_data, list) or any(not isinstance(v, str) for v in excluded_data):
+            raise ValueError("--exclude-board-hashes must point to a JSON list of hashes")
+        excluded = set(excluded_data)
+    try:
+        result = prepare_reward_data(
+            train_records, evaluator, args.output, development_records=development_records,
+            train_source=args.train_records, train_manifest=args.train_manifest,
+            development_source=args.development_records,
+            development_manifest=args.development_manifest,
+            calibration_size=args.calibration_size, calibration_seed=args.calibration_seed,
+            train_limit=args.train_limit,
+            min_reliable_gaps=args.min_reliable_gaps, z_threshold=args.z_threshold,
+            fixed_scale=args.fixed_scale, scale_source=args.scale_source,
+            exclude_board_hashes=excluded, cache_dir=args.cache_dir,
+            batch_size=args.batch_size,
+            progress=not args.no_progress,
+            continuation_factory=args.continuation_factory,
+            continuation_config_sha256=hashlib.sha256(
+                json.dumps(json.loads(args.continuation_kwargs), sort_keys=True,
+                           separators=(",", ":")).encode()
+            ).hexdigest(),
+        )
+    except Exception as error:
+        from experiments.grpo.runtime import BudgetExceeded
+
+        if isinstance(error, BudgetExceeded):
+            print(f"Reward preparation paused: {error}. Completed returns are cached; rerun with the same inputs to resume.")
+            raise SystemExit(75) from None
+        raise
     diagnostics = result["training_selection"]["diagnostics"]
     coverage = diagnostics["selected_coverage"]
     print(json.dumps({

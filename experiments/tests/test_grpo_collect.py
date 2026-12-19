@@ -112,6 +112,9 @@ def test_mlx_collection_loads_sft_by_default_and_accepts_updated_adapter(
     result = collect(
         tmp_path / "mlx", games=1, max_moves=3, policy_name="mlx",
         model_path=model_path, adapter_path=adapter_path,
+        policy_factory=lambda name, adapter: _default_policy(
+            name, adapter, model_path, "cuda", "float32"
+        ),
         environment_factory=lambda max_moves: Game2048(max_moves=max_moves),
     )
     assert loaded[-1] == {"model_path": model_path, "adapter_path": adapter_path}
@@ -141,3 +144,170 @@ def test_failed_episodes_are_preserved_even_without_training_rows(tmp_path: Path
     assert manifest["collection"]["games_failed"] == 1
     assert manifest["outputs"]["train"]["rows"] == 0
     assert (output / "train.records.jsonl").read_text() == ""
+
+
+def test_interrupted_collection_resumes_only_uncached_episodes_and_reuses_full_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Completed games survive a budget stop; fully cached resume skips policy loading."""
+    from experiments.grpo import runtime
+
+    class CountingPolicy:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def choose(self, board: Any, legal: Any, seed: int = 0) -> str:
+            del board, seed
+            self.calls += 1
+            return str(legal[0])
+
+    policy = CountingPolicy()
+    factory_calls = 0
+
+    def policy_factory(*_: Any) -> CountingPolicy:
+        nonlocal factory_calls
+        factory_calls += 1
+        return policy
+
+    output = tmp_path / "resumable"
+    cache = output / ".collection-checkpoints"
+    original_check = runtime.check_work_budget
+
+    def stop_after_one_completed_game() -> None:
+        if (cache / "episode-00000.json").is_file():
+            raise runtime.BudgetExceeded("test stop")
+
+    monkeypatch.setattr(runtime, "check_work_budget", stop_after_one_completed_game)
+    with pytest.raises(runtime.BudgetExceeded, match="test stop"):
+        collect(
+            output, games=2, boards_per_game=2, max_moves=1, seed=654,
+            policy_name="greedy", policy_factory=policy_factory,
+            batch_size=1,
+            environment_factory=lambda cap: Game2048(max_moves=cap),
+            exploration_game_fraction=0.0,
+        )
+
+    assert (cache / "episode-00000.json").is_file()
+    assert not (output / "manifest.json").exists()
+    assert not (output / "train.records.jsonl").exists()
+    assert policy.calls == 1
+
+    monkeypatch.setattr(runtime, "check_work_budget", original_check)
+    manifest = collect(
+        output, games=2, boards_per_game=2, max_moves=1, seed=654,
+        policy_name="greedy", policy_factory=policy_factory,
+        batch_size=1,
+        environment_factory=lambda cap: Game2048(max_moves=cap),
+        exploration_game_fraction=0.0, resume=True,
+    )
+    assert manifest["collection"]["games_requested"] == 2
+    assert manifest["collection_cache"]["cached_episode_count"] == 2
+    assert policy.calls == 2
+    assert factory_calls == 2
+
+    (output / "manifest.json").unlink()
+    (output / "train.records.jsonl").unlink()
+    (output / "trainingseeds.json").unlink()
+    collect(
+        output, games=2, boards_per_game=2, max_moves=1, seed=654,
+        policy_name="greedy", policy_factory=policy_factory,
+        batch_size=1,
+        environment_factory=lambda cap: Game2048(max_moves=cap),
+        exploration_game_fraction=0.0, resume=True,
+    )
+    assert factory_calls == 2
+    assert policy.calls == 2
+
+
+def test_resume_initializes_identity_in_empty_collection_scaffolding(tmp_path: Path) -> None:
+    """Recover the mkdir-before-identity crash without loading cached work."""
+    output = tmp_path / "empty-scaffold"
+    checkpoint = output / ".collection-checkpoints"
+    checkpoint.mkdir(parents=True)
+
+    manifest = collect(
+        output,
+        games=1,
+        max_moves=1,
+        seed=31,
+        policy_name="greedy",
+        policy_factory=lambda *_: GreedyPolicy(),
+        environment_factory=lambda cap: Game2048(max_moves=cap),
+        exploration_game_fraction=0.0,
+        resume=True,
+    )
+
+    assert (checkpoint / "identity.json").is_file()
+    assert manifest["collection"]["games_requested"] == 1
+
+
+def test_resume_without_identity_rejects_unknown_scaffold_files(tmp_path: Path) -> None:
+    """An unknown file prevents guessing that an unbound cache is empty."""
+    output = tmp_path / "unknown-scaffold"
+    checkpoint = output / ".collection-checkpoints"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "notes.txt").write_text("unknown state")
+    loaded: list[bool] = []
+
+    with pytest.raises(ValueError, match="unknown output files|checkpoint files"):
+        collect(
+            output,
+            games=1,
+            max_moves=1,
+            seed=31,
+            policy_name="greedy",
+            policy_factory=lambda *_: loaded.append(True),
+            environment_factory=lambda cap: Game2048(max_moves=cap),
+            exploration_game_fraction=0.0,
+            resume=True,
+        )
+
+    assert loaded == []
+
+
+def test_resume_rejects_policy_identity_mismatch_before_loading(tmp_path: Path) -> None:
+    """A cache created for one policy cannot silently feed another policy run."""
+    output = tmp_path / "policy-mismatch"
+    policy_loads: list[str] = []
+
+    def policy_factory(name: str, adapter: Path | None) -> GreedyPolicy:
+        del adapter
+        policy_loads.append(name)
+        return GreedyPolicy()
+
+    collect(
+        output, games=1, max_moves=1, seed=432, policy_name="greedy",
+        policy_factory=policy_factory,
+        environment_factory=lambda cap: Game2048(max_moves=cap),
+        exploration_game_fraction=0.0,
+    )
+    with pytest.raises(ValueError, match="resume identity mismatch"):
+        collect(
+            output, games=1, max_moves=1, seed=432, policy_name="random",
+            policy_factory=policy_factory,
+            environment_factory=lambda cap: Game2048(max_moves=cap),
+            exploration_game_fraction=0.0, resume=True,
+        )
+    assert policy_loads == ["greedy"]
+
+
+def test_resume_rejects_tampered_episode_cache_content(tmp_path: Path) -> None:
+    """A complete output is not trusted when a durable episode payload changed."""
+    output = tmp_path / "tampered-cache"
+    collect(
+        output, games=1, max_moves=1, seed=77, policy_name="greedy",
+        policy_factory=lambda *_: GreedyPolicy(),
+        environment_factory=lambda cap: Game2048(max_moves=cap),
+        exploration_game_fraction=0.0,
+    )
+    cache_file = output / ".collection-checkpoints" / "episode-00000.json"
+    episode_cache = json.loads(cache_file.read_text())
+    episode_cache["records"] = []
+    cache_file.write_text(json.dumps(episode_cache))
+    with pytest.raises(ValueError, match="content hash mismatch"):
+        collect(
+            output, games=1, max_moves=1, seed=77, policy_name="greedy",
+            policy_factory=lambda *_: GreedyPolicy(),
+            environment_factory=lambda cap: Game2048(max_moves=cap),
+            exploration_game_fraction=0.0, resume=True,
+        )

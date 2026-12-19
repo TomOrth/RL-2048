@@ -33,6 +33,7 @@ from app.prompts import PROMPT_VERSION, SYSTEM_PROMPT
 logger = logging.getLogger(__name__)
 
 ResultCallback = Callable[[GameResult], None]
+GameProgressCallback = Callable[[int, int], None]
 
 
 class _ActiveGame:
@@ -48,6 +49,79 @@ class _ActiveGame:
         self.steps = 0
         self.latencies: list[float] = []
         self.error: str | None = None
+
+
+class _GameProgress:
+    """Show game completion and occasional live scheduler activity."""
+
+    def __init__(self, total: int, enabled: bool) -> None:
+        """Create a progress display for a fixed number of games."""
+        self.total = total
+        self.enabled = enabled
+        self.completed = 0
+        self.started = 0.0
+        self.last_report = 0.0
+        self.bar: Any = None
+
+    def start(self) -> None:
+        """Start the bar when interactive, otherwise announce the run."""
+        self.started = self.last_report = time.monotonic()
+        if self.enabled and sys.stderr.isatty():
+            try:
+                from tqdm import tqdm
+            except ImportError:
+                pass
+            else:
+                self.bar = tqdm(total=self.total, desc="Game evaluation", unit="game", dynamic_ncols=True)
+        if self.bar is None and self.total:
+            logger.info("Games 0/%s: starting; active 0", f"{self.total:,}")
+
+    def move(self, active: int, moves: int) -> None:
+        """Report active-game details at a low frequency."""
+        now = time.monotonic()
+        interval = 1 if self.bar is not None else 10
+        if now - self.last_report < interval:
+            return
+        elapsed = now - self.started
+        if self.bar is not None:
+            self.bar.set_postfix_str(f"active={active} active_moves={moves} elapsed={elapsed / 60:.1f}m")
+        else:
+            logger.info("Games %s/%s: active %d, active moves %d; elapsed %.1f min",
+                        f"{self.completed:,}", f"{self.total:,}", active, moves, elapsed / 60)
+        self.last_report = now
+
+    def result(self) -> None:
+        """Advance completed-game count and report sparse plain updates."""
+        self.completed += 1
+        if self.bar is not None:
+            self.bar.update(1)
+        elif self.completed == 1 or self.completed % 25 == 0 or self.completed == self.total:
+            elapsed = time.monotonic() - self.started
+            rate = self.completed / elapsed if elapsed else 0
+            eta = (self.total - self.completed) / rate if rate else 0
+            logger.info("Games %s/%s: elapsed %.1f min, %.2f games/s, ETA %.1f min",
+                        f"{self.completed:,}", f"{self.total:,}", elapsed / 60, rate, eta / 60)
+
+    def write_result(self, result: GameResult) -> None:
+        """Write JSON between bar redraws when stdout and stderr share a terminal."""
+        serialized = json.dumps(result)
+        if self.bar is not None:
+            self.bar.write(serialized, file=sys.stdout, end="\n")
+            sys.stdout.flush()
+        else:
+            print(serialized, flush=True)
+
+    def close(self, *, stopped: bool = False) -> None:
+        """Close the terminal display and report whether evaluation stopped."""
+        if self.bar is not None:
+            if stopped:
+                self.bar.set_description_str("Game evaluation stopped")
+            self.bar.close()
+        elif self.total:
+            status = "stopped" if stopped else "finished"
+            logger.info("Game evaluation %s: %s/%s games; elapsed %.1f min", status,
+                        f"{self.completed:,}", f"{self.total:,}",
+                        (time.monotonic() - self.started) / 60)
 
 
 def _batch_chooser(policy: Policy) -> BatchPolicy | None:
@@ -106,13 +180,18 @@ def parse_action(raw: str, legal: list[Direction]) -> Direction | None:
     return None
 
 
-def evaluate_game(policy: Policy, seed: int, max_moves: int = 10000) -> GameResult:
+def evaluate_game(
+    policy: Policy, seed: int, max_moves: int = 10000, *,
+    on_progress: GameProgressCallback | None = None,
+) -> GameResult:
     """Play one game and retain policy failures as an explicit result status.
 
     Args:
         policy: Policy implementing the legal-action interface.
         seed: Independent tile-spawn seed for this game.
         max_moves: Hard move cap used to prevent unbounded evaluation.
+        on_progress: Optional callback invoked after each move with active-game
+            count (one) and this game's move count.
 
     Returns:
         Scores, move count, latency, and completion/failure status for the game.
@@ -140,6 +219,8 @@ def evaluate_game(policy: Policy, seed: int, max_moves: int = 10000) -> GameResu
         outcome = play(board, direction, spawn_rng)
         board, score = outcome.board, score + outcome.score_delta
         steps += 1
+        if on_progress is not None:
+            on_progress(1, steps)
 
     status: Literal["failed", "game_over", "capped"] = (
         "failed" if error else "game_over" if not legal_moves(board) else "capped"
@@ -163,6 +244,7 @@ def evaluate_games(
     *,
     batch_size: int = 8,
     on_result: ResultCallback | None = None,
+    on_progress: GameProgressCallback | None = None,
 ) -> list[GameResult]:
     """Evaluate games independently, batching compatible policies across active boards.
 
@@ -172,6 +254,9 @@ def evaluate_games(
         max_moves: Per-game move cap.
         batch_size: Maximum active boards sent to one policy call.
         on_result: Optional callback invoked as each game completes.
+        on_progress: Optional callback invoked after progress in active games,
+            with the active-game count and active games' move total, which may
+            change when a finished game's slot is refilled.
 
     Returns:
         Game results in the same order as ``seeds``. Each participating action
@@ -193,7 +278,7 @@ def evaluate_games(
     if batch_policy is None:
         results = []
         for seed in seeds:
-            result = evaluate_game(policy, seed, max_moves)
+            result = evaluate_game(policy, seed, max_moves, on_progress=on_progress)
             results.append(result)
             if on_result is not None:
                 on_result(result)
@@ -231,6 +316,8 @@ def evaluate_games(
                 batch_games.append(game)
                 batch_legal.append(legal)
         active = unfinished
+        if on_progress is not None:
+            on_progress(len(active), sum(game.steps for game in active))
         if not batch_games:
             continue
 
@@ -265,6 +352,9 @@ def evaluate_games(
             game.board = outcome.board
             game.score += outcome.score_delta
             game.steps += 1
+
+        if on_progress is not None:
+            on_progress(len(active), sum(game.steps for game in active))
 
         if failed_games:
             active = [game for game in active if game.index not in failed_games]
@@ -495,7 +585,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--no-progress", action="store_true",
-        help="Use plain-text board progress instead of terminal bars",
+        help="Disable terminal progress bars and retain sparse plain-text updates",
     )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -518,30 +608,38 @@ def main() -> None:
     logger.info("Gameplay evaluation: %s games.%s", f"{len(seeds):,}",
                 " Board evaluation runs afterward." if args.boards else "")
 
+    progress = _GameProgress(len(seeds), enabled=not args.no_progress)
+    progress.start()
+
     def report_game(result: GameResult) -> None:
         """Print one completed result immediately for progress monitoring."""
-        print(json.dumps(result), flush=True)
+        progress.result()
+        progress.write_result(result)
 
-    if args.policy == "random":
-        # A fresh selector per seed preserves the existing independent RNG streams.
-        for seed in seeds:
+    try:
+        if args.policy == "random":
+            # A fresh selector per seed preserves the existing independent RNG streams.
+            for seed in seeds:
+                policy = make_policy(
+                    args.policy, stable_seed("selector", seed), args.model_path, args.adapter_path, args.device
+                )
+                result = evaluate_game(policy, seed, args.max_moves, on_progress=progress.move)
+                results.append(result)
+                report_game(result)
+        elif seeds:
             policy = make_policy(
-                args.policy, stable_seed("selector", seed), args.model_path, args.adapter_path, args.device
+                args.policy, stable_seed("selector", seeds[0]), args.model_path, args.adapter_path, args.device
             )
-            result = evaluate_game(policy, seed, args.max_moves)
-            results.append(result)
-            report_game(result)
-    elif seeds:
-        policy = make_policy(
-            args.policy, stable_seed("selector", seeds[0]), args.model_path, args.adapter_path, args.device
-        )
-        results = evaluate_games(
-            policy,
-            seeds,
-            args.max_moves,
-            batch_size=args.batch_size,
-            on_result=report_game,
-        )
+            results = evaluate_games(
+                policy,
+                seeds,
+                args.max_moves,
+                batch_size=args.batch_size,
+                on_result=report_game,
+                on_progress=progress.move,
+            )
+    finally:
+        progress.close(stopped=len(results) != len(seeds))
 
     agreement = None
     logger.info("Gameplay finished: %s games.", f"{len(results):,}")

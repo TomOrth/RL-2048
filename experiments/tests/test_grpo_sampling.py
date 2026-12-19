@@ -52,6 +52,26 @@ def test_final_subset_preserves_games_and_difficulty_coverage() -> None:
     }
 
 
+def test_exact_tile_coverage_separates_256_from_512() -> None:
+    """The collection report exposes naturally reached 256 and 512 tiles separately."""
+    records = [row(game, empty=5, largest=tile) for game, tile in enumerate((256, 512))]
+    result = select_records(records, None, 2048)
+    coverage = result["diagnostics"]["selected_coverage"]["max_tile"]
+    assert coverage == {"256": 1, "512": 1}
+
+
+def test_previous_round_board_hashes_are_excluded_and_reported() -> None:
+    """Round-level exclusions remove exact repeats before selection and expose counts."""
+    reused, fresh = row(0), row(1, empty=9)
+    digest = board_hash(reused["board"])
+    result = select_records(
+        [reused, fresh], 2, 2048, excluded_board_hashes={digest},
+    )
+    assert [item["board"] for item in result["records"]] == [fresh["board"]]
+    assert result["diagnostics"]["previous_round_board_rows_excluded"] == 1
+    assert result["diagnostics"]["shortfall"] == 1
+
+
 def test_deduplication_filters_single_action_and_failed_rows_with_shortfall(tmp_path: Path) -> None:
     """Do not fill a requested budget with duplicates or uninformative boards."""
     original = row(0)

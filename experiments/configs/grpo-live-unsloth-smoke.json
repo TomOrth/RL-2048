@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "output_dir": "runs/grpo-live-unsloth-smoke",
+  "model_path": "artifacts/models/qwen3-1.7b-sft-2048",
+  "incoming_adapter_path": "runs/grpo-trl-mps-corner/adapter",
+  "scale_source": "data/grpo-trl-mps-rewards/manifest.json",
+  "backend": "unsloth",
+  "device": "cuda",
+  "dtype": "bfloat16",
+  "run_seed": 8192,
+  "group_size": 8,
+  "max_updates": 1,
+  "max_trajectory_attempts": 8,
+  "max_wall_hours": 0.5,
+  "microbatch_size": 1,
+  "max_candidate_batch_size": 4,
+  "report_every_groups": 1
+}

@@ -7,24 +7,36 @@ import importlib.metadata
 import json
 import logging
 import math
+import os
 import random
+import shutil
+import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from experiments.common import ROOT, file_hash, git_state, write_json
+from experiments.common import ROOT, file_hash, git_state
 from experiments.grpo.config import (
     hash_weights,
     load_config,
     resolve_path,
+    validate_adapter_artifact,
     validate_model_artifact,
     validate_reward_inputs,
 )
+from experiments.grpo.runtime import BudgetExceeded, check_work_budget
 
 logger = logging.getLogger(__name__)
 _DIRECTIONS = {"up", "down", "left", "right"}
+
+
+def _load_incoming_adapter(model: Any, adapter_path: Path) -> Any:
+    """Attach one existing LoRA adapter as trainable PEFT parameters."""
+    from peft import PeftModel
+
+    return PeftModel.from_pretrained(model, adapter_path, is_trainable=True)
 
 
 def parse_direction(completion: Any) -> str | None:
@@ -226,25 +238,54 @@ def build_training_objects(
             from datasets import Dataset
             from trl import GRPOConfig, GRPOTrainer
 
-            model, tokenizer = FastLanguageModel.from_pretrained(
-                model_name=str(resolve_path(config["model_path"])),
-                max_seq_length=config["max_prompt_length"] + config["max_completion_length"],
-                load_in_4bit=False,
-                dtype=torch.bfloat16,
-                fast_inference=False,
-                local_files_only=True,
-                trust_remote_code=False,
-            )
-            model = FastLanguageModel.get_peft_model(
-                model,
-                r=config["lora_rank"],
-                target_modules=config["target_modules"],
-                lora_alpha=config["lora_alpha"],
-                lora_dropout=config["lora_dropout"],
-                bias="none",
-                use_gradient_checkpointing="unsloth",
-                random_state=config["seed"],
-            )
+            _require_pinned_unsloth_stack()
+            model_path = resolve_path(config["model_path"])
+            incoming_adapter = config.get("incoming_adapter_path")
+            # The exported Transformers-5 tokenizer config stores unnamed tokens
+            # as a list. Point Unsloth at a temporary normalized copy; the model
+            # and original tokenizer artifacts remain untouched.
+            with _unsloth_tokenizer_compat_dir(model_path) as tokenizer_dir:
+                if incoming_adapter:
+                    with _unsloth_adapter_compat_dir(resolve_path(incoming_adapter), model_path) as adapter_dir:
+                        model, _ = FastLanguageModel.from_pretrained(
+                            model_name=str(adapter_dir),
+                            tokenizer_name=str(tokenizer_dir),
+                            max_seq_length=config["max_prompt_length"] + config["max_completion_length"],
+                            load_in_4bit=False,
+                            dtype=torch.bfloat16,
+                            fast_inference=False,
+                            local_files_only=True,
+                            trust_remote_code=False,
+                        )
+                else:
+                    model, _ = FastLanguageModel.from_pretrained(
+                        model_name=str(model_path),
+                        tokenizer_name=str(tokenizer_dir),
+                        max_seq_length=config["max_prompt_length"] + config["max_completion_length"],
+                        load_in_4bit=False,
+                        dtype=torch.bfloat16,
+                        fast_inference=False,
+                        local_files_only=True,
+                        trust_remote_code=False,
+                    )
+            if not incoming_adapter:
+                model = FastLanguageModel.get_peft_model(
+                    model,
+                    r=config["lora_rank"],
+                    target_modules=config["target_modules"],
+                    lora_alpha=config["lora_alpha"],
+                    lora_dropout=config["lora_dropout"],
+                    bias="none",
+                    use_gradient_checkpointing="unsloth",
+                    random_state=config["seed"],
+                )
+            else:
+                # Loading an adapter directory with Unsloth's loader takes the
+                # PEFT adapter path and restores it trainable; don't create a
+                # second LoRA module over it.
+                FastLanguageModel.for_training(model)
+            from experiments.grpo.tokenization import load_tokenizer
+            tokenizer = load_tokenizer(model_path)
         else:
             from datasets import Dataset
             from peft import LoraConfig
@@ -259,14 +300,19 @@ def build_training_objects(
                 attn_implementation="sdpa", trust_remote_code=False,
                 device_map=None,
             )
-            peft_config = LoraConfig(
-                r=config["lora_rank"], lora_alpha=config["lora_alpha"],
-                lora_dropout=config["lora_dropout"], target_modules=config["target_modules"],
-                bias="none", task_type="CAUSAL_LM",
-            )
+            incoming_adapter = config.get("incoming_adapter_path")
+            if incoming_adapter:
+                model = _load_incoming_adapter(model, resolve_path(incoming_adapter))
+            else:
+                peft_config = LoraConfig(
+                    r=config["lora_rank"], lora_alpha=config["lora_alpha"],
+                    lora_dropout=config["lora_dropout"], target_modules=config["target_modules"],
+                    bias="none", task_type="CAUSAL_LM",
+                )
         dataset = Dataset.from_list(rows)
     else:
         # Test seam: injected constructor factories avoid all ML imports and allocations.
+        peft_config = None
         torch = modules.get("torch")
         Dataset = modules["Dataset"]
         GRPOConfig = modules["GRPOConfig"]
@@ -274,7 +320,13 @@ def build_training_objects(
         model, tokenizer = modules["load_model"](config)
         dataset = Dataset.from_list(rows)
         if config["backend"] == "trl":
-            peft_config = modules["peft_config"](config)
+            if config.get("incoming_adapter_path"):
+                load_adapter = modules.get("load_adapter")
+                if not callable(load_adapter):
+                    raise RuntimeError("Injected incoming-adapter builds require a load_adapter factory")
+                model = load_adapter(model, config)
+            else:
+                peft_config = modules["peft_config"](config)
 
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -326,16 +378,139 @@ def build_training_objects(
         processing_class=tokenizer,
         peft_config=peft_config if config["backend"] == "trl" else None,
     )
+    if modules is None:
+        _validate_effective_grpo_batch(config, trainer)
     if modules is None and trainer.accelerator.device.type != config.get("device", "cuda"):
         raise RuntimeError(f"Requested {config.get('device', 'cuda')}, got {trainer.accelerator.device}")
     return trainer, tokenizer
+
+
+def _validate_effective_grpo_batch(config: dict[str, Any], trainer: Any) -> None:
+    """Reject any backend rewrite that changes the configured prompt-group reuse."""
+    args = trainer.args
+    expected = {
+        "per_device_train_batch_size": int(config.get(
+            "per_device_train_batch_size", config["num_generations"],
+        )),
+        "gradient_accumulation_steps": int(config["gradient_accumulation_steps"]),
+        "num_generations": int(config["num_generations"]),
+        "num_iterations": int(config.get("num_iterations", 1)),
+    }
+    observed = {
+        "per_device_train_batch_size": int(args.per_device_train_batch_size),
+        "gradient_accumulation_steps": int(args.gradient_accumulation_steps),
+        "num_generations": int(trainer.num_generations),
+        "num_iterations": int(trainer.num_iterations),
+    }
+    if observed != expected:
+        raise RuntimeError(f"Trainer changed configured GRPO batch semantics: {observed} != {expected}")
+    expected_generation_batch = (
+        expected["per_device_train_batch_size"]
+        * expected["gradient_accumulation_steps"]
+        * int(args.world_size)
+    )
+    if int(args.generation_batch_size) != expected_generation_batch:
+        raise RuntimeError(
+            "Trainer generation_batch_size differs from the configured effective batch: "
+            f"{args.generation_batch_size} != {expected_generation_batch}"
+        )
+
+
+def _require_pinned_unsloth_stack() -> None:
+    """Fail early when the private GRPO hook stack differs from the audited pins."""
+    expected = {"trl": "0.27.1", "unsloth": "2026.10.5"}
+    for package, wanted in expected.items():
+        try:
+            actual = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError as error:
+            raise RuntimeError(f"Unsloth training requires pinned {package}=={wanted}") from error
+        if actual != wanted:
+            raise RuntimeError(
+                f"Unsloth GRPO compatibility was audited for {package}=={wanted}; found {actual}"
+            )
+
+
+class _TokenizerCompatDirectory:
+    """Context manager for Unsloth's tokenizer loader without artifact mutation."""
+
+    def __init__(self, source: Path):
+        self.source = source
+        self.temp: tempfile.TemporaryDirectory[str] | None = None
+
+    def __enter__(self) -> Path:
+        config_path = self.source / "tokenizer_config.json"
+        saved = json.loads(config_path.read_text())
+        if not isinstance(saved.get("extra_special_tokens"), list):
+            return self.source
+        tokens = saved["extra_special_tokens"]
+        if any(not isinstance(token, str) for token in tokens):
+            raise ValueError("Expected string values in exported extra_special_tokens")
+        self.temp = tempfile.TemporaryDirectory(prefix="grpo-tokenizer-")
+        target = Path(self.temp.name)
+        for path in self.source.iterdir():
+            if path.name != "tokenizer_config.json" and path.is_file():
+                try:
+                    (target / path.name).symlink_to(path.resolve())
+                except OSError:
+                    shutil.copy2(path, target / path.name)
+        saved["extra_special_tokens"] = {}
+        saved["additional_special_tokens"] = tokens
+        (target / "tokenizer_config.json").write_text(json.dumps(saved))
+        return target
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        if self.temp is not None:
+            self.temp.cleanup()
+
+
+def _unsloth_tokenizer_compat_dir(model_path: Path) -> _TokenizerCompatDirectory:
+    """Return an ephemeral canonical-tokenizer view for Unsloth's loader."""
+    return _TokenizerCompatDirectory(model_path)
+
+
+class _AdapterCompatDirectory:
+    """Expose adapter weights with a host-correct base path without mutation."""
+
+    def __init__(self, source: Path, model_path: Path):
+        self.source = source
+        self.model_path = model_path
+        self.temp: tempfile.TemporaryDirectory[str] | None = None
+
+    def __enter__(self) -> Path:
+        self.temp = tempfile.TemporaryDirectory(prefix="grpo-adapter-")
+        target = Path(self.temp.name)
+        for path in self.source.iterdir():
+            destination = target / path.name
+            if path.name == "adapter_config.json":
+                config = json.loads(path.read_text())
+                config["base_model_name_or_path"] = str(self.model_path.resolve())
+                destination.write_text(json.dumps(config))
+            elif path.is_file():
+                try:
+                    destination.symlink_to(path.resolve())
+                except OSError:
+                    shutil.copy2(path, destination)
+        if not (target / "adapter_config.json").is_file():
+            raise FileNotFoundError(f"Incoming adapter config is missing: {self.source}")
+        return target
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        if self.temp is not None:
+            self.temp.cleanup()
+
+
+def _unsloth_adapter_compat_dir(adapter_path: Path, model_path: Path) -> _AdapterCompatDirectory:
+    """Return a temporary PEFT adapter view with the active base-model path."""
+    return _AdapterCompatDirectory(adapter_path, model_path)
 
 
 def install_behavior_likelihood_recorder(
     trainer: Any,
     rows: list[dict[str, Any]],
     output_path: Path,
-) -> None:
+    *,
+    generation_start: int = 0,
+) -> dict[str, int]:
     """Record behavior likelihoods before any optimizer update.
 
     Recompute one forward pass after the pinned TRL generation/reward method
@@ -348,6 +523,7 @@ def install_behavior_likelihood_recorder(
         trainer: Constructed TRL 0.27.1 trainer.
         rows: Prepared dataset rows (retained for API compatibility).
         output_path: Destination for generated IDs and token log probabilities.
+        generation_start: Next generation ID restored from a saved checkpoint.
 
     Raises:
         RuntimeError: If the pinned scoring API or sampling settings differ.
@@ -362,10 +538,9 @@ def install_behavior_likelihood_recorder(
     if trainer.accelerator.num_processes != 1:
         raise RuntimeError("The initial GRPO behavior logger supports one training process")
     original = trainer._generate_and_score_completions
-    generation_counter = 0
+    generation_state = {"generation_counter": generation_start}
 
     def audited_generate_and_score(inputs: list[dict[str, Any]]) -> Any:
-        nonlocal generation_counter
         import torch
 
         output = original(inputs)
@@ -389,7 +564,7 @@ def install_behavior_likelihood_recorder(
                 token_ids = [token for token, keep in zip(tokens, token_mask, strict=True) if keep]
                 token_logps = [score for score, keep in zip(scores, token_mask, strict=True) if keep]
                 stream.write(json.dumps({
-                    "generation_id": generation_counter,
+                    "generation_id": generation_state["generation_counter"],
                     "sample_index": index,
                     "sample_id": row.get("sample_id"),
                     "board_hash": row["board_hash"],
@@ -402,10 +577,346 @@ def install_behavior_likelihood_recorder(
                         "top_k": trainer.top_k, "sampling": "on-policy Transformers generate",
                     },
                 }, sort_keys=True) + "\n")
-        generation_counter += 1
+        generation_state["generation_counter"] += 1
         return output
 
     trainer._generate_and_score_completions = audited_generate_and_score
+    return generation_state
+
+
+def restore_audit_logs(output_path: Path, checkpoint_path: Path) -> int:
+    """Truncate append-only audits to the exact checkpointed byte cursors.
+
+    Any records written after the latest trainer checkpoint are discarded,
+    because that checkpoint cannot resume from their policy/RNG state.
+    """
+    cursor_path = checkpoint_path / "audit_cursors.json"
+    if not cursor_path.is_file():
+        raise ValueError(f"Checkpoint has no audit cursor: {cursor_path}")
+    cursors = json.loads(cursor_path.read_text())
+    for filename in ("completions.jsonl", "behavior_logprobs.jsonl"):
+        entry = cursors.get("files", {}).get(filename)
+        if (not isinstance(entry, dict) or type(entry.get("bytes")) is not int
+                or type(entry.get("lines")) is not int):
+            raise ValueError(f"Checkpoint audit cursor is invalid for {filename}")
+        path = output_path / filename
+        if not path.is_file() or path.stat().st_size < entry["bytes"]:
+            raise ValueError(f"Audit log is shorter than checkpoint cursor: {path}")
+        with path.open("r+b") as stream:
+            stream.truncate(entry["bytes"])
+        if path.read_bytes().count(b"\n") != entry["lines"]:
+            raise ValueError(f"Audit log line cursor differs from checkpoint: {path}")
+    generation_counter = cursors.get("generation_counter")
+    if type(generation_counter) is not int or generation_counter < 0:
+        raise ValueError("Checkpoint generation counter is invalid")
+    return generation_counter
+
+
+def truncate_audit_logs(output_path: Path) -> None:
+    """Clear audit rows when explicitly restarting optimizer state from scratch."""
+    for name in ("completions.jsonl", "behavior_logprobs.jsonl"):
+        path = output_path / name
+        if path.exists():
+            path.write_bytes(b"")
+
+
+def _cpu_tree(value: Any) -> Any:
+    """Copy buffered TRL inputs to CPU while preserving their container shape."""
+    import torch
+
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().clone()
+    if isinstance(value, dict):
+        return {key: _cpu_tree(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_cpu_tree(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_cpu_tree(item) for item in value)
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    raise TypeError(f"Unsupported object in TRL generation buffer: {type(value).__name__}")
+
+
+def _device_tree(value: Any, device: Any) -> Any:
+    """Move restored buffered TRL tensors to the trainer's accelerator device."""
+    import torch
+
+    if isinstance(value, torch.Tensor):
+        return value.to(device)
+    if isinstance(value, dict):
+        return {key: _device_tree(item, device) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_device_tree(item, device) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_device_tree(item, device) for item in value)
+    return value
+
+
+def _grpo_resume_settings(trainer: Any) -> dict[str, int]:
+    """Capture the pinned TRL buffering dimensions needed for an exact resume."""
+    args = trainer.args
+    return {
+        "steps_per_generation": int(args.steps_per_generation),
+        "num_iterations": int(trainer.num_iterations),
+        "gradient_accumulation_steps": int(args.gradient_accumulation_steps),
+        "per_device_train_batch_size": int(args.per_device_train_batch_size),
+        "num_generations": int(trainer.num_generations),
+        "generation_batch_size": int(args.generation_batch_size),
+        "world_size": int(args.world_size),
+    }
+
+
+def _write_torch_atomic(path: Path, value: dict[str, Any]) -> None:
+    """Publish a torch checkpoint payload atomically beside its destination."""
+    import torch
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            torch.save(value, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def complete_training_checkpoints(output_path: Path) -> list[Path]:
+    """List checkpoints with committed full trainer and GRPO reuse state."""
+    complete: list[Path] = []
+    for checkpoint in output_path.glob("checkpoint-*"):
+        if not checkpoint.is_dir():
+            continue
+        commit_path = checkpoint / "resume_commit.json"
+        if not commit_path.is_file():
+            continue
+        try:
+            commit = json.loads(commit_path.read_text())
+            files = commit["files"]
+            for filename in ("audit_cursors.json", "grpo_resume_state.pt", "training_identity.json"):
+                path = checkpoint / filename
+                record = files[filename]
+                if (not path.is_file() or path.stat().st_size != record["bytes"]
+                        or file_hash(path) != record["sha256"]):
+                    raise ValueError("Committed resume payload changed")
+            required = set(commit["required_trainer_files"])
+            required.update(("trainer_state.json", "optimizer.pt", "scheduler.pt"))
+            if not any((checkpoint / name).is_file() for name in (
+                "adapter_model.safetensors", "model.safetensors", "pytorch_model.bin",
+                "model.safetensors.index.json", "pytorch_model.bin.index.json",
+            )):
+                raise ValueError("Checkpoint model weights are missing")
+            if any(not (checkpoint / name).is_file() for name in required):
+                raise ValueError("Checkpoint trainer state is incomplete")
+            saved_step = json.loads((checkpoint / "trainer_state.json").read_text()).get("global_step")
+            if saved_step != commit.get("global_step"):
+                raise ValueError("Checkpoint global step differs from resume commit")
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+            continue
+        complete.append(checkpoint)
+    def checkpoint_step(path: Path) -> int:
+        try:
+            return int(path.name.removeprefix("checkpoint-"))
+        except ValueError:
+            return -1
+
+    return sorted(complete, key=checkpoint_step)
+
+
+def restore_grpo_resume_state(trainer: Any, checkpoint_path: Path) -> None:
+    """Restore TRL's generation buffer omitted by upstream Trainer checkpoints."""
+    import torch
+
+    committed = {path.resolve() for path in complete_training_checkpoints(checkpoint_path.parent)}
+    if checkpoint_path.resolve() not in committed:
+        raise ValueError("Checkpoint lacks a valid full trainer and GRPO reuse-state commit")
+    commit = json.loads((checkpoint_path / "resume_commit.json").read_text())
+    saved_global_step = json.loads((checkpoint_path / "trainer_state.json").read_text()).get("global_step")
+    if type(saved_global_step) is not int or saved_global_step != commit.get("global_step"):
+        raise ValueError("Checkpoint global step is invalid")
+    state = torch.load(checkpoint_path / "grpo_resume_state.pt", map_location="cpu", weights_only=True)
+    if not isinstance(state, dict) or state.get("global_step") != saved_global_step:
+        raise ValueError("Saved GRPO reuse state has a different global step")
+    if state.get("settings") != _grpo_resume_settings(trainer):
+        raise ValueError("Saved GRPO generation settings differ from this resume")
+    micro_step = state.get("micro_step")
+    accumulation = trainer.args.gradient_accumulation_steps
+    if type(micro_step) is not int or micro_step != saved_global_step * accumulation:
+        raise ValueError("Saved TRL private step is not aligned with optimizer checkpoint")
+    buffered_inputs = state.get("buffered_inputs")
+    generate_every = trainer.args.steps_per_generation * trainer.num_iterations
+    if micro_step % generate_every and buffered_inputs is None:
+        raise ValueError("Checkpoint is mid-generation reuse but has no buffered GRPO inputs")
+    trainer._step = micro_step
+    trainer._buffered_inputs = _device_tree(buffered_inputs, trainer.accelerator.device)
+
+
+def install_checkpoint_safety_callback(
+    trainer: Any,
+    output_path: Path,
+    generation_state: dict[str, int],
+    training_identity: dict[str, Any],
+) -> None:
+    """Persist audit/reuse state and stop only after a safe checkpoint save."""
+    from transformers import TrainerCallback
+
+    class CheckpointSafetyCallback(TrainerCallback):  # type: ignore[misc]
+        pending_budget_error: BaseException | None = None
+
+        def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+            try:
+                check_work_budget()
+            except BudgetExceeded as error:
+                self.pending_budget_error = error
+                control.should_save = True
+            return control
+
+        def on_save(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+            checkpoint = Path(args.output_dir) / f"checkpoint-{state.global_step}"
+            checkpoint.mkdir(parents=True, exist_ok=True)
+            files = {}
+            for filename in ("completions.jsonl", "behavior_logprobs.jsonl"):
+                path = output_path / filename
+                content = path.read_bytes() if path.exists() else b""
+                files[filename] = {
+                    "bytes": len(content),
+                    "lines": content.count(b"\n"),
+                }
+            _write_json_atomic(checkpoint / "audit_cursors.json", {
+                "global_step": state.global_step,
+                "generation_counter": generation_state["generation_counter"],
+                "files": files,
+            })
+            _write_json_atomic(checkpoint / "training_identity.json", training_identity)
+            micro_step = trainer._step
+            accumulation = trainer.args.gradient_accumulation_steps
+            if micro_step != state.global_step * accumulation:
+                raise RuntimeError("TRL private step is not aligned with the optimizer checkpoint")
+            _write_torch_atomic(checkpoint / "grpo_resume_state.pt", {
+                "version": 1,
+                "global_step": state.global_step,
+                "micro_step": micro_step,
+                "settings": _grpo_resume_settings(trainer),
+                "buffered_inputs": _cpu_tree(trainer._buffered_inputs),
+            })
+            required_trainer_files = [
+                "trainer_state.json", "optimizer.pt", "scheduler.pt", "rng_state.pth",
+            ]
+            model_files = [name for name in (
+                "adapter_model.safetensors", "model.safetensors", "pytorch_model.bin",
+                "model.safetensors.index.json", "pytorch_model.bin.index.json",
+            ) if (checkpoint / name).is_file()]
+            if not all((checkpoint / name).is_file() for name in required_trainer_files) or not model_files:
+                raise RuntimeError("Upstream Trainer checkpoint is missing full model/optimizer/RNG state")
+            required_trainer_files.extend(model_files)
+            committed_files = {}
+            for name in ("audit_cursors.json", "grpo_resume_state.pt", "training_identity.json"):
+                path = checkpoint / name
+                committed_files[name] = {"bytes": path.stat().st_size, "sha256": file_hash(path)}
+            # This marker is the commit point: a partial save before it is
+            # ignored by complete_training_checkpoints and may be restarted.
+            _write_json_atomic(checkpoint / "resume_commit.json", {
+                "version": 1,
+                "global_step": state.global_step,
+                "required_trainer_files": required_trainer_files,
+                "files": committed_files,
+            })
+            if self.pending_budget_error is not None:
+                raise self.pending_budget_error
+            return control
+
+    trainer.add_callback(CheckpointSafetyCallback())
+
+
+def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
+    """Write JSON through a sibling temporary file to survive interruption."""
+    try:
+        from experiments.grpo.runtime import atomic_json
+    except ImportError:
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(json.dumps(value, sort_keys=True, indent=2) + "\n")
+        temporary.replace(path)
+    else:
+        atomic_json(path, value)
+
+
+def _training_identity(
+    config: dict[str, Any],
+    model_artifact: dict[str, Any],
+    reward_data: Path,
+    incoming_adapter: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Build a strict resume identity from config and all immutable inputs."""
+    immutable = {
+        "config": config,
+        "model": model_artifact,
+        "training_stack": {
+            package: _package_version(package)
+            for package in ("torch", "transformers", "trl", "datasets", "peft", "unsloth")
+        },
+        "reward_files": {
+            name: file_hash(reward_data / name)
+            for name in ("manifest.json", "prompts.jsonl", "reward_table.jsonl", "calibration.jsonl")
+        },
+        "incoming_adapter": incoming_adapter,
+    }
+    import hashlib
+    digest = hashlib.sha256(
+        json.dumps(immutable, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return {"sha256": digest, **immutable}
+
+
+def _validate_incoming_adapter_model_identity(
+    adapter: dict[str, Any] | None,
+    model_artifact: dict[str, Any],
+) -> None:
+    """Compare copied adapter provenance with the actual configured base weights."""
+    if adapter is None:
+        return
+    source_model = adapter.get("source_model")
+    if source_model is None:
+        if not adapter.get("base_locator_matches"):
+            raise ValueError("Relocated incoming adapter lacks source model weight identity")
+        return
+    source_hashes = source_model.get("weight_sha256")
+    actual_hashes = model_artifact.get("weight_sha256")
+    if not isinstance(source_hashes, dict) or source_hashes != actual_hashes:
+        raise ValueError("Incoming adapter source base weights differ from the configured model")
+    for key in ("architecture", "model_type", "revision"):
+        saved, actual = source_model.get(key), model_artifact.get(key)
+        if saved is not None and actual is not None and saved != actual:
+            raise ValueError(f"Incoming adapter source base {key} differs from the configured model")
+
+
+def _package_version(name: str) -> str | None:
+    """Return a package version without importing its runtime modules."""
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _validate_training_reward_contract(config: dict[str, Any], manifest: dict[str, Any]) -> None:
+    """Require reward condition and configured coefficients to match preparation."""
+    reward_config = manifest.get("config", {})
+    score_weight = float(config.get("score_weight", 1.0))
+    observed_score_weight = float(reward_config.get("score_weight", 1.0))
+    if not math.isclose(score_weight, observed_score_weight, rel_tol=0.0, abs_tol=1e-12):
+        raise ValueError("Training config score_weight differs from the prepared reward manifest")
+    if config["reward_condition"] != "score+corner+emptiness":
+        return
+    if manifest.get("reward_condition") not in (None, "score+corner+emptiness"):
+        raise ValueError("Reward package condition differs from score+corner+emptiness")
+    for key in ("corner_weight", "emptiness_weight"):
+        expected = float(config.get(key, 0.0))
+        observed = float(reward_config.get(key, 0.0))
+        if not math.isclose(expected, observed, rel_tol=0.0, abs_tol=1e-12):
+            raise ValueError(f"Training config {key} differs from the prepared reward manifest")
+    if not math.isclose(float(reward_config.get("snake_weight", 0.0)), 0.0, abs_tol=1e-12):
+        raise ValueError("score+corner+emptiness requires snake_weight=0")
 
 
 def _validate_prompt_lengths(tokenizer: Any, rows: list[dict[str, Any]], limit: int) -> None:
@@ -463,6 +974,15 @@ def main() -> None:
     parser.add_argument("--preflight-only", action="store_true", help="Validate local inputs without importing ML libraries")
     parser.add_argument("--max-steps", type=int, help="Override optimizer steps for a short verification run")
     parser.add_argument("--output", type=Path, help="Override run directory; existing directories are rejected")
+    resume_group = parser.add_mutually_exclusive_group()
+    resume_group.add_argument(
+        "--resume-from-checkpoint", type=Path,
+        help="Resume the full trainer state from an exact checkpoint in the existing output run",
+    )
+    resume_group.add_argument(
+        "--restart-incomplete", action="store_true",
+        help="Restart an interrupted run from its incoming adapter when it has no full trainer checkpoint",
+    )
     args = parser.parse_args()
     config = load_config(args.config)
     if args.max_steps is not None:
@@ -475,17 +995,32 @@ def main() -> None:
     if not model_path.is_dir():
         raise FileNotFoundError(f"Local SFT model directory not found: {model_path}")
     model_artifact = validate_model_artifact(model_path)
+    incoming_adapter = None
+    if config.get("incoming_adapter_path"):
+        incoming_adapter = validate_adapter_artifact(
+            resolve_path(config["incoming_adapter_path"]),
+            model_path=model_path,
+            lora_rank=config["lora_rank"],
+            lora_alpha=config["lora_alpha"],
+            target_modules=config["target_modules"],
+        )
     prompts, reward_manifest = validate_reward_inputs(
         reward_data, expected_source_type=config.get("expected_prompt_source"),
     )
-    if output_path.exists() and not args.preflight_only:
+    _validate_training_reward_contract(config, reward_manifest)
+    if output_path.exists() and not args.preflight_only and not args.resume_from_checkpoint and not args.restart_incomplete:
         raise ValueError(f"Adapter output already exists: {output_path}; choose a new adapter_path")
+    if args.resume_from_checkpoint and not output_path.is_dir():
+        raise ValueError("--resume-from-checkpoint requires the existing run output directory")
+    if args.restart_incomplete and not output_path.is_dir():
+        raise ValueError("--restart-incomplete requires an existing run output directory")
     preflight = {
         "prompt_rows": len(prompts),
         "reward_manifest_sha256": file_hash(reward_data / "manifest.json"),
         "prompt_sha256": file_hash(reward_data / "prompts.jsonl"),
         "reward_table_sha256": file_hash(reward_data / "reward_table.jsonl"),
         "model_artifact": model_artifact,
+        "incoming_adapter": incoming_adapter,
         "training_backend": config["backend"],
         "requested_device": config["device"],
         "model_hash_status": "checkpoint shards are structurally verified; SHA-256 is computed only for a real training run",
@@ -495,33 +1030,91 @@ def main() -> None:
         return
 
     model_artifact["weight_sha256"] = hash_weights(model_path, model_artifact)
+    _validate_incoming_adapter_model_identity(incoming_adapter, model_artifact)
+    identity = _training_identity(config, model_artifact, reward_data, incoming_adapter)
+    checkpoint_path: Path | None = None
+    generation_start = 0
+    restart_existing_run: dict[str, Any] | None = None
+    if args.resume_from_checkpoint:
+        checkpoint_path = args.resume_from_checkpoint.resolve()
+        if checkpoint_path.parent.resolve() != output_path.resolve() or not checkpoint_path.is_dir():
+            raise ValueError("Resume checkpoint must be a direct checkpoint-* child of the configured run")
+        if checkpoint_path.resolve() not in {
+            path.resolve() for path in complete_training_checkpoints(output_path)
+        }:
+            raise ValueError("Resume checkpoint has no complete Trainer and GRPO reuse-state commit")
+        run_path = output_path / "run.json"
+        checkpoint_identity_path = checkpoint_path / "training_identity.json"
+        if not run_path.is_file() or not checkpoint_identity_path.is_file():
+            raise ValueError("Resume requires run provenance and checkpoint training identity files")
+        saved_run = json.loads(run_path.read_text())
+        saved_identity = saved_run.get("training_identity", {})
+        checkpoint_identity = json.loads(checkpoint_identity_path.read_text())
+        if saved_identity.get("sha256") != identity["sha256"]:
+            raise ValueError("Saved run config or immutable model/reward/adapter inputs differ from this resume")
+        if checkpoint_identity.get("sha256") != identity["sha256"]:
+            raise ValueError("Checkpoint was created for different training inputs")
+        generation_start = restore_audit_logs(output_path, checkpoint_path)
+    elif args.restart_incomplete:
+        run_path = output_path / "run.json"
+        if not run_path.is_file():
+            if any(not path.name.startswith(".run.json.") for path in output_path.iterdir()):
+                raise ValueError("Restart requires run provenance; refusing to reuse an unidentified output directory")
+            # An empty directory (or an unfinished first atomic JSON write)
+            # contains no training work to recover and can be initialized.
+        else:
+            restart_existing_run = json.loads(run_path.read_text())
+            if restart_existing_run.get("training_identity", {}).get("sha256") != identity["sha256"]:
+                raise ValueError("Saved run config or immutable model/reward/adapter inputs differ from this restart")
+            if restart_existing_run.get("status") == "completed":
+                raise ValueError("A completed run cannot be restarted in place")
+            if complete_training_checkpoints(output_path):
+                raise ValueError("A full trainer checkpoint exists; use --resume-from-checkpoint")
+            truncate_audit_logs(output_path)
+    elif output_path.exists() and not args.preflight_only:
+        raise ValueError(f"Adapter output already exists: {output_path}; choose a new adapter_path")
     tables = {
         row["board_hash"]: row
         for row in (json.loads(line) for line in (reward_data / "reward_table.jsonl").read_text().splitlines())
     }
-    output_path.mkdir(parents=True)
-    run = {
-        "config": config,
-        "config_sha256": file_hash(args.config),
-        "git": git_state(),
-        "model": {
-            "path": str(model_path), "id": config["model_id"], "revision": config["model_revision"],
-            **model_artifact,
-        },
-        "reward_manifest": reward_manifest,
-        "preflight": preflight,
-        "generation": {
-            "backend": "transformers_generate_via_trl",
-            "constrained_sampling": False,
-            "temperature": config["temperature"], "top_p": config["top_p"], "top_k": 0,
-            "num_generations": config["num_generations"],
-            "completion_log_probabilities": "Exact sampled token IDs and temperature-adjusted per-token and sequence log-probabilities are persisted to behavior_logprobs.jsonl using the pinned TRL 0.27.1 scoring helper.",
-        },
-        "seed": config["seed"],
-        "versions": {},
-        "status": "starting",
-    }
-    write_json(output_path / "run.json", run)
+    output_path.mkdir(parents=True, exist_ok=True)
+    if args.resume_from_checkpoint:
+        run = json.loads((output_path / "run.json").read_text())
+        run["status"] = "resuming"
+        run["resume_from_checkpoint"] = str(checkpoint_path)
+    elif restart_existing_run is not None:
+        run = restart_existing_run
+        run["status"] = "restarting"
+        run.pop("error", None)
+        run.pop("adapter_update", None)
+        run.pop("training_metrics", None)
+        run.pop("adapter_save_verification", None)
+        run.pop("resume_from_checkpoint", None)
+    else:
+        run = {
+            "config": config,
+            "config_sha256": file_hash(args.config),
+            "training_identity": identity,
+            "git": git_state(),
+            "model": {
+                "path": str(model_path), "id": config["model_id"], "revision": config["model_revision"],
+                **model_artifact,
+            },
+            "incoming_adapter": incoming_adapter,
+            "reward_manifest": reward_manifest,
+            "preflight": preflight,
+            "generation": {
+                "backend": "transformers_generate_via_trl",
+                "constrained_sampling": False,
+                "temperature": config["temperature"], "top_p": config["top_p"], "top_k": 0,
+                "num_generations": config["num_generations"],
+                "completion_log_probabilities": "Exact sampled token IDs and temperature-adjusted per-token and sequence log-probabilities are persisted to behavior_logprobs.jsonl using the pinned TRL 0.27.1 scoring helper.",
+            },
+            "seed": config["seed"],
+            "versions": {},
+            "status": "starting",
+        }
+    _write_json_atomic(output_path / "run.json", run)
     package_names = ["torch", "transformers", "trl", "datasets", "peft"]
     if config["backend"] == "unsloth":
         package_names.append("unsloth")
@@ -540,9 +1133,11 @@ def main() -> None:
         trainer, tokenizer = build_training_objects(
             config, make_dataset_rows(prompts), reward_functions, output_path
         )
-        install_behavior_likelihood_recorder(
-            trainer, make_dataset_rows(prompts), output_path / "behavior_logprobs.jsonl"
+        generation_state = install_behavior_likelihood_recorder(
+            trainer, make_dataset_rows(prompts), output_path / "behavior_logprobs.jsonl",
+            generation_start=generation_start,
         )
+        install_checkpoint_safety_callback(trainer, output_path, generation_state, identity)
         run["runtime"] = {
             "trainer_class": f"{type(trainer).__module__}.{type(trainer).__name__}",
             "device": str(trainer.accelerator.device),
@@ -556,9 +1151,13 @@ def main() -> None:
         if not initial_adapter or any("lora_" not in name for name in initial_adapter):
             raise RuntimeError("Expected a frozen SFT model with trainable GRPO LoRA parameters only")
         run["status"] = "running"
-        write_json(output_path / "run.json", run)
+        _write_json_atomic(output_path / "run.json", run)
         started = time.perf_counter()
-        trainer.train()
+        if checkpoint_path:
+            restore_grpo_resume_state(trainer, checkpoint_path)
+            trainer.train(resume_from_checkpoint=str(checkpoint_path))
+        else:
+            trainer.train()
         trainer.save_model(str(output_path / "adapter"))
         tokenizer.save_pretrained(str(output_path / "adapter"))
         delta_squared = sum(
@@ -577,13 +1176,16 @@ def main() -> None:
         run["status"] = "completed"
         run["elapsed_seconds"] = time.perf_counter() - started
     except Exception as error:
+        if isinstance(error, BudgetExceeded):
+            run.update(status="budget_stopped", error=str(error))
+            raise SystemExit(75) from error
         run.update(status="failed", error=f"{type(error).__name__}: {error}")
         raise
     except KeyboardInterrupt:
         run["status"] = "interrupted"
         raise
     finally:
-        write_json(output_path / "run.json", run)
+        _write_json_atomic(output_path / "run.json", run)
     print(json.dumps({"status": run["status"], "runtime": run["runtime"],
                       "adapter_update": run["adapter_update"],
                       "adapter_save_verification": run["adapter_save_verification"]}, indent=2))

@@ -8,7 +8,7 @@ from typing import Any
 from experiments.common import stable_seed
 from experiments.grpo.rewards import board_hash
 
-SAMPLING_VERSION = "balanced-reachable-boards-v1"
+SAMPLING_VERSION = "balanced-reachable-boards-v2-exact-256-512"
 
 
 def _features(row: dict[str, Any]) -> tuple[str, str, str, str]:
@@ -20,7 +20,7 @@ def _features(row: dict[str, Any]) -> tuple[str, str, str, str]:
     occupancy = f"{lower}-{min(lower + 3, 15)}"
     largest = max(value for line in board for value in line)
     tile = ("<=32" if largest <= 32 else "64-128" if largest <= 128
-            else "256-512" if largest <= 512 else ">=1024")
+            else str(largest) if largest in (256, 512) else ">=1024")
     return game, occupancy, tile, str(row.get("stage", "unknown"))
 
 
@@ -41,6 +41,7 @@ def select_records(
     seed: int,
     *,
     balance_by: str = "game",
+    excluded_board_hashes: set[str] | None = None,
 ) -> dict[str, Any]:
     """Select unique boards with at least two legal actions using coverage counts.
 
@@ -57,6 +58,7 @@ def select_records(
         limit: Maximum selected count, or all distinct eligible boards.
         seed: Seed used only for deterministic selection priorities.
         balance_by: ``game`` for final preparation or ``stage`` within one game.
+        excluded_board_hashes: Exact board identities already used in another round.
 
     Returns:
         Selected records in source order, auditable IDs, and coverage diagnostics.
@@ -68,15 +70,19 @@ def select_records(
         raise ValueError("Selection limit must be a positive integer or None")
     if balance_by not in ("game", "stage"):
         raise ValueError("balance_by must be game or stage")
+    excluded_board_hashes = excluded_board_hashes or set()
     failed = [row for row in records if row.get("collector_game_status") == "failed"]
     single = [row for row in records if row.get("collector_game_status") != "failed"
               and len(row["legal_moves"]) < 2]
+    excluded = [row for row in records if board_hash(row["board"]) in excluded_board_hashes]
     eligible = [row for row in records if row.get("collector_game_status") != "failed"
-                and len(row["legal_moves"]) >= 2]
+                and len(row["legal_moves"]) >= 2
+                and board_hash(row["board"]) not in excluded_board_hashes]
     # Keep every owner of a repeated board until that board is selected.
     candidates = []
     for index, row in enumerate(records):
-        if row.get("collector_game_status") == "failed" or len(row["legal_moves"]) < 2:
+        if (row.get("collector_game_status") == "failed" or len(row["legal_moves"]) < 2
+                or board_hash(row["board"]) in excluded_board_hashes):
             continue
         digest = board_hash(row["board"])
         features = _features(row)
@@ -124,6 +130,7 @@ def select_records(
             "minimum_legal_moves": 2,
             "failed_episode_rows_excluded": len(failed),
             "single_action_rows_excluded": len(single),
+            "previous_round_board_rows_excluded": len(excluded),
             "eligible_source_rows": len(eligible),
             "unique_eligible_boards": unique_count,
             "duplicate_eligible_rows": len(eligible) - unique_count,
