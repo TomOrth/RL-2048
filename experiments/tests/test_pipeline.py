@@ -10,16 +10,12 @@ import pytest
 
 from app.engine import legal_moves, new_board, play
 from app.prompts import SYSTEM_PROMPT, board_prompt, messages
-from app.llm import router
 from experiments.evaluation.policies import GreedyPolicy, RandomPolicy
 from experiments.evaluation.run import evaluate_boards, evaluate_game, main as evaluation_main, parse_action
 from experiments.evaluation.compare import compare
 from experiments.sft.prepare import canonical_key, prepare, source_board, validate_game
 from experiments.sft.train import Metrics
 from experiments.types import Board, DatasetSplit, Direction
-
-ROUTER_PROMPT = getattr(router, "SYSTEM_PROMPT")
-router_board_prompt = getattr(router, "_board_prompt")
 
 
 def test_metrics_callback_persists_and_plots_reports_before_rejecting_nonfinite(tmp_path):
@@ -71,12 +67,13 @@ def write_games(path: Path, games: list[dict[str, Any]]) -> None:
     path.write_text("".join(json.dumps(g) + "\n" for g in games))
 
 
-def test_shared_prompt_is_identical_to_connector():
+def test_shared_prompt_contains_only_rules_and_current_board():
     board = [[0, 2, 4, 0], [0]*4, [0]*4, [0]*4]
     legal = legal_moves(board)
-    assert SYSTEM_PROMPT == ROUTER_PROMPT
-    assert board_prompt(board, legal) == router_board_prompt(board, legal)
-    assert messages(board, legal)[1]["content"] == board_prompt(board, legal)
+    assert messages(board, legal) == [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": board_prompt(board, legal)},
+    ]
 
 
 def test_source_orientation_and_transition_audit():

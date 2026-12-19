@@ -9,8 +9,11 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from app.contracts import LLMSettingsRequest, LLMSettingsResponse
-from app.llm.router import LLMManager, _response_format, create_llm_router, resolve_completion_url
+from app.llm.client import _response_format, complete, resolve_completion_url
+from app.llm.manager import LLMManager
+from app.llm.router import create_llm_router
 from app.main import create_app
+from app.prompts import messages
 from app.sessions import SessionStore
 
 
@@ -50,7 +53,7 @@ def test_check_logs_502_cause_without_credentials_or_raw_body(caplog, upstream_s
     manager = app.state.llm_manager
     manager.client_factory = mock_client(lambda _: httpx.Response(upstream_status, json=body))
     config(manager, game_id, api_key="test-secret")
-    caplog.set_level(logging.INFO, logger="app.llm.router")
+    caplog.set_level(logging.INFO, logger="app.llm")
 
     with TestClient(app) as client:
         response = client.post(f"/api/games/{game_id}/llm/check")
@@ -128,7 +131,7 @@ async def test_wire_contract_and_action_parse():
     }
     assert payload["max_completion_tokens"] == 64
     assert "max_tokens" not in payload
-    assert [message["role"] for message in payload["messages"]] == ["system", "user"]
+    assert payload["messages"] == messages(initial.board, initial.legal_moves)
     rows = "\n".join(" ".join(str(value) for value in row) for row in initial.board)
     assert payload["messages"][1]["content"] == (
         "Board (rows top to bottom; columns left to right; 0 means empty):\n"
@@ -300,7 +303,7 @@ async def test_valid_but_illegal_direction_is_rejected():
     config(manager, game_id)
     settings = manager.settings[game_id]
     with pytest.raises(Exception, match="illegal move"):
-        await manager._complete(settings, [[0] * 4 for _ in range(4)], ["left"])
+        await complete(manager.client_factory, settings, [[0] * 4 for _ in range(4)], ["left"])
 
 
 @pytest.mark.asyncio
