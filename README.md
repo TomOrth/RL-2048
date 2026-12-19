@@ -1,20 +1,65 @@
 # RL-2048
 
-Exploration into using RL and fine-tuning techniques to make an LLM play 2048.
+Can reinforcement learning help a language model play 2048 after it learns to imitate recorded moves? We trained Qwen3-1.7B with supervised fine-tuning (SFT), then tested two forms of Group Relative Policy Optimization (GRPO).
 
-A local 2048 web app for human play, external HTTP controllers, and an OpenAI-compatible LLM. The browser and model use one authoritative Python game engine.
+[Live GRPO model](https://huggingface.co/tomorth212/qwen3-1.7b-2048-grpo-live) · [SFT model](https://huggingface.co/tomorth212/qwen3-1.7b-2048-sft) · [Training commands](experiments/README.md) · [Local web app](#start-the-app)
 
-The repository includes an MLX LoRA SFT pipeline for Qwen3-1.7B on Apple Silicon, shared-engine evaluation, and training plots under `experiments/`; see [experiment commands](experiments/README.md). The first local smoke test is complete. The larger pilot and GRPO remain later milestones.
+## Results across 100 games
 
-MLX evaluation batches up to eight boards or active games by default. Use `--batch-size 1` for sequential inference; see [batching checks and commands](docs/evaluation-batching.md).
+SFT more than doubled the average score. Live GRPO had the highest average and reached a 512 tile in 11 games. No checkpoint reached a 1024 or 2048 tile. The game awards points for every merge, so the score can exceed 2048 without a 2048 tile.
 
-## Local fine-tuning results
+| Qwen3-1.7B checkpoint | Mean score | Median score | Mean moves | Games reaching 512 |
+| --- | ---: | ---: | ---: | ---: |
+| Base | 1,163.84 | 1,106 | 126.35 | 0 |
+| SFT | 2,461.76 | 2,418 | 217.68 | 4 |
+| Fixed-reward GRPO | 2,546.00 | 2,352 | 221.94 | 7 |
+| Live GRPO | 2,748.96 | 2,504 | 235.98 | 11 |
 
-The first run used 256 decisions from two training games. Development loss fell from 1.694 to 0.214; expert-action agreement was 8/24 before training and 12/24 after. Gameplay below compares the same two seeds. These small development samples verify the pipeline and do not establish generalization. See [the methods and results](docs/sft-smoke-results.md).
+**How much did live GRPO help?** It scored higher than fixed-reward GRPO on 50 seeds, lower on 37, and tied on 13. The mean gain was 203 points. The paired 95% bootstrap interval ranged from −99 to +506 points, so the evidence for an improvement remains inconclusive.
 
-![Qwen3-1.7B local SFT smoke-test learning curve and development evaluation](docs/figures/sft-smoke/smoke-overview.png)
+All four checkpoints played the same 100 development seeds. We reused these seeds during model selection. We evaluated the base and SFT models with MLX and the GRPO models with Transformers on Apple Silicon. The runtime change makes it harder to isolate the effect of GRPO relative to SFT.
 
-[Download PNG/SVG figures and regenerate them](docs/figures/sft-smoke/README.md). Training automatically refreshes loss, memory, and throughput plots; evaluation reports provide gameplay and expert-agreement plots. Dataset: [yethdev/2048-gameplay-dataset](https://huggingface.co/datasets/yethdev/2048-gameplay-dataset), by Yeth; [preserved license](experiments/sft/dataset-LICENSE.txt).
+## How the model learned
+
+### 1. Imitate recorded moves
+
+We trained a rank-16 LoRA adapter on 10,000 decisions from 5,402 games in [Yeth's 2048 dataset](https://huggingface.co/datasets/yethdev/2048-gameplay-dataset). We split the data by game and checked each move against the Python game engine. Training took about 65 minutes on Apple Silicon.
+
+On 100 validation boards, the model's agreement with recorded moves rose from 32% to 52%. We merged the adapter into Qwen3-1.7B to create the starting point for GRPO.
+
+[Training plots](docs/figures/sft-pilot/README.md) · [Dataset license](experiments/sft/dataset-LICENSE.txt)
+
+### 2. Estimate the value of each move
+
+For each legal move on 32 training boards, we played out eight games using the frozen SFT model after the first move. We averaged the points earned to estimate the value of each move. We then trained a new LoRA adapter for 500 optimizer steps using this fixed [reward table](docs/grpo-training.md).
+
+```text
+move reward = estimated points / 1164 + 0.10 × corner
+```
+
+The corner bonus applied when a largest tile occupied any corner after the slide and before the random tile appeared. An illegal move or malformed answer earned −1. The divisor 1,164 came from the median difference between action values that passed the [calibration check](docs/grpo-reward-design.md).
+
+### 3. Learn from live games
+
+We continued training the same adapter on one NVIDIA A40 for about 7.5 hours. The model played eight trajectories from the same starting board per update. We subtracted the group's mean reward from each trajectory's reward to determine which moves to reinforce.
+
+```text
+trajectory reward = points gained / 1164
+                  + 0.50 × fraction of moves with a largest tile in a corner
+                  + 0.80 × average fraction of empty cells
+```
+
+Both board features used the position after each slide and before the next tile appeared. Some trajectories started from earlier games. Only points earned after the starting position counted.
+
+Over 64 updates, the model played 512 trajectories and made 71,771 moves. It encountered 70,311 distinct decision boards. None contained a tile larger than 512, so the model had little opportunity to learn late-game play.
+
+## Try the trained model
+
+The [published checkpoint and Python example](https://huggingface.co/tomorth212/qwen3-1.7b-2048-grpo-live#use-the-standalone-model) include the merged weights, prompt template, and inference helper. You can load the model without a separate adapter.
+
+For evaluation, the engine supplies the current board and legal directions. With thinking disabled, the model scores each complete legal JSON answer, such as `{"direction":"left"}`, including the end token. The evaluator picks the answer with the highest summed log probability. The web app below uses a separate chat interface and can produce different moves.
+
+We measured the [100-game results](https://huggingface.co/tomorth212/qwen3-1.7b-2048-grpo-live/blob/main/evaluation-development-100.json) before merging the live adapter. The merged model selected the same moves on all 64 boards in a separate verification check.
 
 ## Start the app
 
